@@ -1,0 +1,19 @@
+[package]
+name = "clipcoffer-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clipcoffer-core = { path = "../core" }
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+base64.workspace = true
+image.workspace = true
+x11rb.workspace = true
+ksni.workspace = true
+ashpd.workspace = true
+futures-lite = "2"

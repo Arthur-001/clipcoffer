@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=ClipCoffer
+GenericName=Clipboard Manager
+Comment=Fast, native, low-RAM Linux clipboard manager & drag-and-drop shelf
+Exec=clipcoffer --toggle
+Icon=io.github.clipcoffer.ClipCoffer
+Terminal=false
+Categories=Utility;GTK;
+Keywords=clipboard;history;snippets;shelf;drag;drop;
+StartupNotify=true
+SingleMainWindow=true
+Actions=toggle-shelf;
+
+[Desktop Action toggle-shelf]
+Name=Toggle Drag-Drop Shelf
+Exec=clipcoffer --toggle-shelf

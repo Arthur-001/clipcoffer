@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/platform",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["ClipCoffer Contributors"]
+license = "MIT"
+repository = "https://github.com/clipcoffer/clipcoffer"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+aes-gcm = "0.10"
+rand = "0.8"
+pbkdf2 = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+directories = "6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+oo7 = { version = "0.4", default-features = false, features = ["tokio", "native_crypto"] }
+x11rb = { version = "0.13", features = ["xfixes", "xtest"] }
+ksni = "0.2"
+ashpd = { version = "0.10", default-features = false, features = ["tokio"] }
+gtk4 = { version = "0.9", features = ["v4_12"] }
+libadwaita = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

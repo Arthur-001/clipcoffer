@@ -1,0 +1,43 @@
+[package]
+name = "clipcoffer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fast, native, low-RAM Linux clipboard manager & drag-and-drop shelf with encrypted secrets"
+
+[[bin]]
+name = "clipcoffer"
+path = "src/main.rs"
+
+[dependencies]
+clipcoffer-core = { path = "../core" }
+clipcoffer-platform = { path = "../platform" }
+anyhow.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true
+
+[package.metadata.deb]
+maintainer = "ClipCoffer Contributors"
+copyright = "2026, ClipCoffer Contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """
+ClipCoffer is a fast, native, low-RAM Linux clipboard manager and floating
+Drag-and-Drop Shelf built in Rust with GTK4 and libadwaita. Features event-driven
+clipboard history (text, HTML, images), pinned reordering, text replacements,
+GNOME Keyring-backed AES-256-GCM encrypted secrets, and X11/Wayland support."""
+depends = "$auto, libgtk-4-1, libadwaita-1-0, xclip, wl-clipboard"
+section = "utils"
+priority = "optional"
+assets = [
+    ["../../target/release/clipcoffer", "usr/bin/clipcoffer", "755"],
+    ["../../packaging/io.github.clipcoffer.ClipCoffer.desktop", "usr/share/applications/io.github.clipcoffer.ClipCoffer.desktop", "644"],
+    ["../../assets/icons/clipcoffer-512.png", "usr/share/icons/hicolor/512x512/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
+    ["../../assets/icons/clipcoffer-256.png", "usr/share/icons/hicolor/256x256/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
+    ["../../assets/icons/clipcoffer-128.png", "usr/share/icons/hicolor/128x128/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
+    ["../../assets/icons/clipcoffer-64.png", "usr/share/icons/hicolor/64x64/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
+    ["../../assets/icons/clipcoffer-32.png", "usr/share/icons/hicolor/32x32/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
+]

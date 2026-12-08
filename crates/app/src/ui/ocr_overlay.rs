@@ -23,22 +23,34 @@ const LIVE_OCR_TITLE: &str = "ClipCoffer Live OCR";
 const OCR_RESULT_TITLE: &str = "ClipCoffer — OCR Text Extractor";
 const OCR_ERROR_TITLE: &str = "OCR Error";
 const COLOR_PICKER_OVERLAY_TITLE: &str = "ClipCoffer Color Picker";
+const COLOR_RESULT_TITLE: &str = "Color Picked";
 
 thread_local! {
     static OCR_LAUNCH_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 fn close_windows_by_titles(app: &adw::Application, titles: &[&str]) -> bool {
+    let mut closed_visible = false;
     let mut closed_any = false;
     for win in app.windows() {
         if let Some(t) = win.title() {
             if titles.contains(&t.as_str()) {
+                if win.is_visible() {
+                    closed_visible = true;
+                }
+                win.set_opacity(0.0);
+                win.set_visible(false);
                 win.close();
                 closed_any = true;
             }
         }
     }
-    closed_any
+    if closed_any {
+        if let Some(display) = gdk::Display::default() {
+            display.flush();
+        }
+    }
+    closed_visible
 }
 
 fn short_ocr_code(code: &str) -> &str {
@@ -62,6 +74,166 @@ fn format_lang_button_label(selected: &[String], installed: &[String]) -> String
         .join("+")
 }
 
+fn resolve_ocr_langs_from_settings(
+    settings: &clipcoffer_core::AppSettings,
+    installed: &[String],
+) -> Vec<String> {
+    let initial_langs = if settings.ocr_active_langs.is_empty() {
+        vec![settings.ocr_default_lang.clone()]
+    } else {
+        settings.ocr_active_langs.clone()
+    };
+    let mut initial_selected: Vec<String> = initial_langs
+        .iter()
+        .filter(|c| installed.contains(c))
+        .cloned()
+        .collect();
+    if initial_selected.is_empty() {
+        if installed.iter().any(|c| c == "eng") {
+            initial_selected.push("eng".to_string());
+        } else if let Some(first) = installed.first() {
+            initial_selected.push(first.clone());
+        } else {
+            initial_selected = initial_langs;
+        }
+    }
+    initial_selected
+}
+
+fn resolve_initial_ocr_langs(ctx: &AppContext, installed: &[String]) -> Vec<String> {
+    let settings = ctx.settings();
+    resolve_ocr_langs_from_settings(&settings, installed)
+}
+
+fn persist_ocr_active_langs_to_db(db: &clipcoffer_core::Database, langs: &[String]) {
+    if langs.is_empty() {
+        return;
+    }
+    if let Ok(mut settings) = db.get_settings() {
+        if settings.ocr_active_langs != langs {
+            settings.ocr_active_langs = langs.to_vec();
+            let _ = db.update_settings(&settings);
+        }
+    }
+}
+
+fn save_ocr_active_langs(ctx: &AppContext, langs: &[String]) {
+    if langs.is_empty() {
+        return;
+    }
+    if let Ok(db) = ctx.db.lock() {
+        persist_ocr_active_langs_to_db(&db, langs);
+    }
+}
+
+fn build_ocr_lang_selector(
+    ctx: AppContext,
+    installed: Vec<String>,
+    initial_selected: Vec<String>,
+) -> (MenuButton, Rc<RefCell<Vec<String>>>) {
+    let selected_langs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(initial_selected.clone()));
+    let lang_menu_btn = MenuButton::builder()
+        .label(&format_lang_button_label(&initial_selected, &installed))
+        .build();
+    let lang_popover = Popover::new();
+    let lang_list_box = GtkBox::new(Orientation::Vertical, 4);
+    lang_list_box.set_margin_top(6);
+    lang_list_box.set_margin_bottom(6);
+    lang_list_box.set_margin_start(8);
+    lang_list_box.set_margin_end(8);
+
+    let suppressing_toggles = Rc::new(Cell::new(false));
+    let lang_checks: Rc<RefCell<Vec<(String, CheckButton)>>> = Rc::new(RefCell::new(Vec::new()));
+    let all_check_opt: Rc<RefCell<Option<CheckButton>>> = Rc::new(RefCell::new(None));
+
+    if installed.len() > 1 {
+        let all_cb = CheckButton::with_label("Installed Languages");
+        all_cb.set_active(initial_selected.len() == installed.len());
+        *all_check_opt.borrow_mut() = Some(all_cb.clone());
+        lang_list_box.append(&all_cb);
+    }
+
+    for code in &installed {
+        let pretty = OCR_LANGUAGES
+            .iter()
+            .find(|l| l.code == code)
+            .map(|l| l.name.to_string())
+            .unwrap_or_else(|| code.clone());
+        let cb = CheckButton::with_label(&pretty);
+        cb.set_active(initial_selected.contains(code));
+        lang_list_box.append(&cb);
+        lang_checks.borrow_mut().push((code.clone(), cb));
+    }
+
+    let sync_selection: Rc<dyn Fn()> = {
+        let checks = lang_checks.clone();
+        let sel = selected_langs.clone();
+        let inst = installed.clone();
+        let btn = lang_menu_btn.clone();
+        let all_cb_ref = all_check_opt.clone();
+        let sup = suppressing_toggles.clone();
+        let ctx_c = ctx.clone();
+        Rc::new(move || {
+            let next: Vec<String> = checks
+                .borrow()
+                .iter()
+                .filter(|(_, cb)| cb.is_active())
+                .map(|(code, _)| code.clone())
+                .collect();
+            btn.set_label(&format_lang_button_label(&next, &inst));
+            if let Some(ref all_cb) = *all_cb_ref.borrow() {
+                sup.set(true);
+                all_cb.set_active(inst.len() > 1 && next.len() == inst.len());
+                sup.set(false);
+            }
+            if !next.is_empty() {
+                save_ocr_active_langs(&ctx_c, &next);
+            }
+            *sel.borrow_mut() = next;
+        })
+    };
+
+    if let Some(ref all_cb) = *all_check_opt.borrow() {
+        let sup = suppressing_toggles.clone();
+        let checks = lang_checks.clone();
+        let sync = sync_selection.clone();
+        all_cb.connect_toggled(move |b| {
+            if sup.get() {
+                return;
+            }
+            let active = b.is_active();
+            sup.set(true);
+            for (_, cb) in checks.borrow().iter() {
+                cb.set_active(active);
+            }
+            sup.set(false);
+            sync();
+        });
+    }
+
+    for (_, cb) in lang_checks.borrow().iter() {
+        let sup = suppressing_toggles.clone();
+        let sync = sync_selection.clone();
+        cb.connect_toggled(move |_| {
+            if sup.get() {
+                return;
+            }
+            sync();
+        });
+    }
+
+    let lang_scroll = ScrolledWindow::builder()
+        .max_content_height(260)
+        .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&lang_list_box)
+        .build();
+    lang_popover.set_child(Some(&lang_scroll));
+    lang_menu_btn.set_popover(Some(&lang_popover));
+    (lang_menu_btn, selected_langs)
+}
+
 /// Launches the fullscreen Live Screen Region OCR overlay.
 /// Captures the screen, lets the user drag a selection box, crops to PNG, runs local Tesseract OCR,
 /// and opens the OCR Result dialog with language switcher + Copy/Paste actions.
@@ -78,11 +250,12 @@ pub fn start_live_screen_ocr(app: &adw::Application, ctx: AppContext, on_copied:
             OCR_RESULT_TITLE,
             OCR_ERROR_TITLE,
             COLOR_PICKER_OVERLAY_TITLE,
+            COLOR_RESULT_TITLE,
         ],
     );
     if closed_existing {
         let app_c = app.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
             if OCR_LAUNCH_GEN.with(|g| g.get()) == gen {
                 start_live_screen_ocr_inner(&app_c, ctx, on_copied);
             }
@@ -145,26 +318,6 @@ fn start_live_screen_ocr_inner(
             cr.rectangle(0.0, 0.0, w, h);
             let _ = cr.fill();
 
-            // Instruction pill at top-center
-            let hint = "Drag to select region for OCR  •  Esc to cancel";
-            cr.set_font_size(14.0);
-            if let Ok(ext) = cr.text_extents(hint) {
-                let px = (w - ext.width()) / 2.0 - 16.0;
-                let py = 24.0;
-                let pw = ext.width() + 32.0;
-                let ph = 34.0;
-                cr.set_source_rgba(0.06, 0.09, 0.16, 0.88);
-                cr.rectangle(px, py, pw, ph);
-                let _ = cr.fill();
-                cr.set_source_rgba(0.22, 0.74, 0.97, 0.85);
-                cr.set_line_width(1.5);
-                cr.rectangle(px, py, pw, ph);
-                let _ = cr.stroke();
-                cr.set_source_rgba(0.95, 0.97, 1.0, 1.0);
-                cr.move_to(px + 16.0, py + 22.0);
-                let _ = cr.show_text(hint);
-            }
-
             if let (Some((x0, y0)), Some((x1, y1))) = (ds.get(), dc.get()) {
                 let rx = x0.min(x1);
                 let ry = y0.min(y1);
@@ -204,6 +357,27 @@ fn start_live_screen_ocr_inner(
     let root_overlay = gtk4::Overlay::new();
     root_overlay.set_child(Some(&picture));
     root_overlay.add_overlay(&drawing);
+
+    // Compact top-middle bar for selecting OCR language(s) before dragging a region
+    let installed_langs = list_installed_languages();
+    let initial_ocr_langs = resolve_initial_ocr_langs(&ctx, &installed_langs);
+    let (overlay_lang_btn, _) =
+        build_ocr_lang_selector(ctx.clone(), installed_langs, initial_ocr_langs);
+    overlay_lang_btn.add_css_class("cc-ocr-lang-btn");
+    overlay_lang_btn.set_tooltip_text(Some("Select OCR detection language(s)"));
+
+    let top_bar = GtkBox::new(Orientation::Horizontal, 6);
+    top_bar.add_css_class("cc-ocr-topbar");
+    top_bar.set_halign(Align::Center);
+    top_bar.set_valign(Align::Start);
+    top_bar.set_margin_top(6);
+
+    let hint_lbl = Label::new(Some("Drag to select • Esc"));
+    hint_lbl.add_css_class("cc-ocr-topbar-label");
+    top_bar.append(&hint_lbl);
+    top_bar.append(&overlay_lang_btn);
+
+    root_overlay.add_overlay(&top_bar);
     overlay.set_content(Some(&root_overlay));
 
     // Motion tracking
@@ -320,13 +494,6 @@ pub fn open_ocr_result_dialog(
 ) {
     close_windows_by_titles(app, &[OCR_RESULT_TITLE, OCR_ERROR_TITLE]);
 
-    let settings = ctx.settings();
-    let initial_langs = if settings.ocr_active_langs.is_empty() {
-        vec![settings.ocr_default_lang.clone()]
-    } else {
-        settings.ocr_active_langs.clone()
-    };
-
     let win = adw::ApplicationWindow::builder()
         .application(app)
         .title(OCR_RESULT_TITLE)
@@ -355,117 +522,11 @@ pub fn open_ocr_result_dialog(
     top_bar.append(&title_lbl);
 
     let installed = list_installed_languages();
-    let mut initial_selected: Vec<String> = initial_langs
-        .iter()
-        .filter(|c| installed.contains(c))
-        .cloned()
-        .collect();
-    if initial_selected.is_empty() {
-        if installed.iter().any(|c| c == "eng") {
-            initial_selected.push("eng".to_string());
-        } else if let Some(first) = installed.first() {
-            initial_selected.push(first.clone());
-        } else {
-            initial_selected = initial_langs.clone();
-        }
-    }
+    let initial_selected = resolve_initial_ocr_langs(&ctx, &installed);
+    let initial_langs = initial_selected.clone();
 
-    let selected_langs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(initial_selected.clone()));
-    let lang_menu_btn = MenuButton::builder()
-        .label(&format_lang_button_label(&initial_selected, &installed))
-        .build();
-    let lang_popover = Popover::new();
-    let lang_list_box = GtkBox::new(Orientation::Vertical, 4);
-    lang_list_box.set_margin_top(6);
-    lang_list_box.set_margin_bottom(6);
-    lang_list_box.set_margin_start(8);
-    lang_list_box.set_margin_end(8);
-
-    let suppressing_toggles = Rc::new(Cell::new(false));
-    let lang_checks: Rc<RefCell<Vec<(String, CheckButton)>>> = Rc::new(RefCell::new(Vec::new()));
-    let all_check_opt: Rc<RefCell<Option<CheckButton>>> = Rc::new(RefCell::new(None));
-
-    if installed.len() > 1 {
-        let all_cb = CheckButton::with_label("Installed Languages");
-        all_cb.set_active(initial_selected.len() == installed.len());
-        *all_check_opt.borrow_mut() = Some(all_cb.clone());
-        lang_list_box.append(&all_cb);
-    }
-
-    for code in &installed {
-        let pretty = OCR_LANGUAGES
-            .iter()
-            .find(|l| l.code == code)
-            .map(|l| l.name.to_string())
-            .unwrap_or_else(|| code.clone());
-        let cb = CheckButton::with_label(&pretty);
-        cb.set_active(initial_selected.contains(code));
-        lang_list_box.append(&cb);
-        lang_checks.borrow_mut().push((code.clone(), cb));
-    }
-
-    let sync_selection: Rc<dyn Fn()> = {
-        let checks = lang_checks.clone();
-        let sel = selected_langs.clone();
-        let inst = installed.clone();
-        let btn = lang_menu_btn.clone();
-        let all_cb_ref = all_check_opt.clone();
-        let sup = suppressing_toggles.clone();
-        Rc::new(move || {
-            let next: Vec<String> = checks
-                .borrow()
-                .iter()
-                .filter(|(_, cb)| cb.is_active())
-                .map(|(code, _)| code.clone())
-                .collect();
-            btn.set_label(&format_lang_button_label(&next, &inst));
-            if let Some(ref all_cb) = *all_cb_ref.borrow() {
-                sup.set(true);
-                all_cb.set_active(inst.len() > 1 && next.len() == inst.len());
-                sup.set(false);
-            }
-            *sel.borrow_mut() = next;
-        })
-    };
-
-    if let Some(ref all_cb) = *all_check_opt.borrow() {
-        let sup = suppressing_toggles.clone();
-        let checks = lang_checks.clone();
-        let sync = sync_selection.clone();
-        all_cb.connect_toggled(move |b| {
-            if sup.get() {
-                return;
-            }
-            let active = b.is_active();
-            sup.set(true);
-            for (_, cb) in checks.borrow().iter() {
-                cb.set_active(active);
-            }
-            sup.set(false);
-            sync();
-        });
-    }
-
-    for (_, cb) in lang_checks.borrow().iter() {
-        let sup = suppressing_toggles.clone();
-        let sync = sync_selection.clone();
-        cb.connect_toggled(move |_| {
-            if sup.get() {
-                return;
-            }
-            sync();
-        });
-    }
-
-    let lang_scroll = ScrolledWindow::builder()
-        .max_content_height(260)
-        .propagate_natural_height(true)
-        .propagate_natural_width(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&lang_list_box)
-        .build();
-    lang_popover.set_child(Some(&lang_scroll));
-    lang_menu_btn.set_popover(Some(&lang_popover));
+    let (lang_menu_btn, selected_langs) =
+        build_ocr_lang_selector(ctx.clone(), installed, initial_selected.clone());
     top_bar.append(&lang_menu_btn);
 
     let rerun_btn = Button::with_label("Re-run");
@@ -749,5 +810,49 @@ mod tests {
             "Installed Languages"
         );
         assert_eq!(format_lang_button_label(&[], &installed), "Select…");
+    }
+
+    #[test]
+    fn persists_and_resolves_ocr_active_langs() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipcoffer_ocr_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.db");
+        let db = clipcoffer_core::Database::open(&db_path, &[7u8; 32]).unwrap();
+        let installed = vec![
+            "eng".to_string(),
+            "chi_sim".to_string(),
+            "chi_tra".to_string(),
+        ];
+
+        // Default resolves to eng
+        let initial = resolve_ocr_langs_from_settings(&db.get_settings().unwrap(), &installed);
+        assert_eq!(initial, vec!["eng".to_string()]);
+
+        // Persist multi-language selection and verify it survives reload
+        let chosen = vec!["chi_sim".to_string(), "eng".to_string()];
+        persist_ocr_active_langs_to_db(&db, &chosen);
+        let reloaded = resolve_ocr_langs_from_settings(&db.get_settings().unwrap(), &installed);
+        assert_eq!(reloaded, chosen);
+
+        // Empty slice must not overwrite saved selection
+        persist_ocr_active_langs_to_db(&db, &[]);
+        let still_saved =
+            resolve_ocr_langs_from_settings(&db.get_settings().unwrap(), &installed);
+        assert_eq!(still_saved, chosen);
+
+        // Uninstalled language falls back to eng
+        let uninstalled_only = vec!["jpn".to_string()];
+        persist_ocr_active_langs_to_db(&db, &uninstalled_only);
+        let fallback = resolve_ocr_langs_from_settings(&db.get_settings().unwrap(), &installed);
+        assert_eq!(fallback, vec!["eng".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

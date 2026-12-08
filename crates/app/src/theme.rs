@@ -544,6 +544,35 @@ window.cc-shelf-color-11, .cc-swatch-11, .cc-hub-thumb-11 {{ background: rgba(74
     border: 1px dashed rgba(245, 158, 11, 0.65);
 }}
 
+.cc-ocr-topbar {{
+    background: rgba(15, 23, 42, 0.90);
+    border: 1px solid rgba(56, 189, 248, 0.72);
+    border-radius: 999px;
+    padding: 2px 8px 2px 10px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}}
+
+.cc-ocr-topbar-label {{
+    color: #f8fafc;
+    font-size: 11px;
+    font-weight: 500;
+}}
+
+.cc-ocr-lang-btn > button {{
+    min-height: 22px;
+    padding: 1px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #38bdf8;
+    background: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.40);
+    border-radius: 999px;
+}}
+
+.cc-ocr-lang-btn > button:hover {{
+    background: rgba(56, 189, 248, 0.25);
+}}
+
 list, list row {{
     background: transparent;
 }}

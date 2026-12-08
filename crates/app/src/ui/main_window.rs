@@ -20,10 +20,7 @@ use clipcoffer_core::content::{extract_url_domain, fuzzy_filter_items, parse_col
 use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
-use clipcoffer_platform::hotkeys::{
-    activate_and_raise_window_by_title, center_window_on_x11_if_origin,
-    stick_windows_to_all_workspaces,
-};
+use clipcoffer_platform::hotkeys::present_x11_window_by_title;
 use clipcoffer_platform::paste::simulate_paste;
 
 use crate::state::AppContext;
@@ -859,9 +856,7 @@ impl MainWindowController {
 
     pub fn open_symbols_tab(&self) {
         self.symbols_tab.set_active(true);
-        self.window.present();
-        activate_and_raise_window_by_title(self.ctx.session, APP_NAME);
-        stick_windows_to_all_workspaces(self.ctx.session);
+        self.show_and_focus();
     }
 
     pub fn reload_collections(&self) {
@@ -1027,9 +1022,15 @@ impl MainWindowController {
         self.suppress_auto_hide.set(suppress);
     }
 
-    pub fn toggle_visibility(&self) {
+    pub fn hide_window(&self) {
         if self.window.is_visible() {
             self.window.set_visible(false);
+        }
+    }
+
+    pub fn toggle_visibility(&self) {
+        if self.window.is_visible() {
+            self.hide_window();
         } else {
             self.show_and_focus();
         }
@@ -1063,10 +1064,10 @@ impl MainWindowController {
         }
 
         self.window.present();
-        center_window_on_x11_if_origin(self.ctx.session, APP_NAME);
-        activate_and_raise_window_by_title(self.ctx.session, APP_NAME);
-        stick_windows_to_all_workspaces(self.ctx.session);
-        self.search_entry.grab_focus();
+        present_x11_window_by_title(self.ctx.session, APP_NAME, true);
+        if self.stack.visible_child_name().as_deref() != Some("symbols") {
+            self.search_entry.grab_focus();
+        }
     }
 
     pub fn show_toast(&self, msg: &str) {

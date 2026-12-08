@@ -394,7 +394,7 @@ fn center_named_window_x11(target_title: &str) -> anyhow::Result<bool> {
             if name == target_title {
                 let geom = conn.get_geometry(win)?.reply()?;
                 let trans = conn.translate_coordinates(win, root, 0, 0)?.reply()?;
-                if trans.dst_x < 40 && trans.dst_y < 60 {
+                if trans.dst_x < 120 && trans.dst_y < 120 {
                     let cx = ((sw - geom.width as i32) / 2).max(0);
                     let cy = ((sh - geom.height as i32) / 2).max(0);
                     let aux = x11rb::protocol::xproto::ConfigureWindowAux::new()
@@ -560,24 +560,52 @@ fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<bool> {
 /// window with `target_title` using `_NET_ACTIVE_WINDOW` (source=2) so Mutter/GNOME Shell
 /// brings it to the front even when invoked from a background global hotkey or D-Bus activation.
 pub fn activate_and_raise_window_by_title(session: SessionType, title: &'static str) {
+    present_x11_window_by_title(session, title, false);
+}
+
+/// Unified, stutter-free X11 window presentation helper:
+/// waits until `title` appears in `_NET_CLIENT_LIST`, then in a single pass sticks it to all
+/// workspaces (if not already sticky), centers it if the WM placed it near the top-left origin,
+/// pins it above other windows (if not already pinned), and activates/focuses it.
+pub fn present_x11_window_by_title(
+    session: SessionType,
+    title: &'static str,
+    center_if_origin: bool,
+) {
     if session != SessionType::X11 {
         return;
     }
     std::thread::spawn(move || {
-        for delay in [20u64, 60, 140, 300] {
+        let mut centered_or_checked = false;
+        for delay in [15u64, 25, 40, 60, 80, 100] {
             std::thread::sleep(std::time::Duration::from_millis(delay));
-            if activate_and_raise_x11(title).unwrap_or(false) {
+            if let Ok(Some(was_near_origin)) =
+                present_and_focus_x11(title, center_if_origin)
+            {
+                centered_or_checked = true;
+                if center_if_origin && was_near_origin {
+                    // Guard once against GNOME Overview closing slightly after initial map
+                    std::thread::sleep(std::time::Duration::from_millis(140));
+                    let _ = center_named_window_x11(title);
+                }
                 break;
             }
         }
+        let _ = centered_or_checked;
     });
 }
 
-fn activate_and_raise_x11(target_title: &str) -> anyhow::Result<bool> {
+fn present_and_focus_x11(
+    target_title: &str,
+    center_if_origin: bool,
+) -> anyhow::Result<Option<bool>> {
     use x11rb::protocol::xproto::InputFocus;
 
     let (conn, screen_num) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let sw = screen.width_in_pixels as i32;
+    let sh = screen.height_in_pixels as i32;
 
     let client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
     let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
@@ -593,7 +621,7 @@ fn activate_and_raise_x11(target_title: &str) -> anyhow::Result<bool> {
         .reply()?;
     let my_pid = std::process::id();
     let mut found = false;
-    let mut all_above = true;
+    let mut was_near_origin = false;
 
     if let Some(windows) = prop.value32() {
         for win in windows {
@@ -624,22 +652,58 @@ fn activate_and_raise_x11(target_title: &str) -> anyhow::Result<bool> {
             }
             found = true;
 
-            let desktop_ev =
-                ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
-            let _ = conn.send_event(
-                false,
-                root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                desktop_ev,
-            );
+            if center_if_origin {
+                if let (Ok(geom_c), Ok(trans_c)) = (
+                    conn.get_geometry(win),
+                    conn.translate_coordinates(win, root, 0, 0),
+                ) {
+                    if let (Ok(geom), Ok(trans)) = (geom_c.reply(), trans_c.reply()) {
+                        if trans.dst_x < 120 && trans.dst_y < 120 {
+                            was_near_origin = true;
+                            let cx = ((sw - geom.width as i32) / 2).max(0);
+                            let cy = ((sh - geom.height as i32) / 2).max(0);
+                            let _ = conn.configure_window(
+                                win,
+                                &ConfigureWindowAux::new().x(cx).y(cy),
+                            );
+                        }
+                    }
+                }
+            }
 
-            let above_ev = ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 2, 0]);
-            let _ = conn.send_event(
-                false,
-                root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                above_ev,
-            );
+            let is_sticky = conn
+                .get_property(false, win, desktop_atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().and_then(|mut v| v.next()))
+                == Some(0xFFFF_FFFF);
+            if !is_sticky {
+                let desktop_ev =
+                    ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
+                let _ = conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    desktop_ev,
+                );
+            }
+
+            let has_above = conn
+                .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 32)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().map(|mut atoms| atoms.any(|a| a == above_atom)))
+                .unwrap_or(false);
+            if !has_above {
+                let above_ev =
+                    ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 2, 0]);
+                let _ = conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    above_ev,
+                );
+            }
 
             let active_ev = ClientMessageEvent::new(32, win, active_atom, [2, 0, 0, 0, 0]);
             let _ = conn.send_event(
@@ -649,22 +713,13 @@ fn activate_and_raise_x11(target_title: &str) -> anyhow::Result<bool> {
                 active_ev,
             );
 
-            let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let _ =
+                conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
             let _ = conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME);
-
-            let has_above = conn
-                .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 32)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .and_then(|r| r.value32().map(|mut atoms| atoms.any(|a| a == above_atom)))
-                .unwrap_or(false);
-            if !has_above {
-                all_above = false;
-            }
         }
     }
     conn.flush()?;
-    Ok(found && all_above)
+    Ok(if found { Some(was_near_origin) } else { None })
 }
 
 /// Returns `(wm_class_lowercase, wm_title)` of the top-level X11 application window currently

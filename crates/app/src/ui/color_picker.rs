@@ -21,22 +21,35 @@ use crate::state::AppContext;
 const COLOR_PICKER_TITLE: &str = "ClipCoffer Color Picker";
 const COLOR_RESULT_TITLE: &str = "Color Picked";
 const LIVE_OCR_OVERLAY_TITLE: &str = "ClipCoffer Live OCR";
+const OCR_RESULT_TITLE: &str = "ClipCoffer — OCR Text Extractor";
+const OCR_ERROR_TITLE: &str = "OCR Error";
 
 thread_local! {
     static COLOR_PICKER_LAUNCH_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 fn close_windows_by_titles(app: &adw::Application, titles: &[&str]) -> bool {
+    let mut closed_visible = false;
     let mut closed_any = false;
     for win in app.windows() {
         if let Some(t) = win.title() {
             if titles.contains(&t.as_str()) {
+                if win.is_visible() {
+                    closed_visible = true;
+                }
+                win.set_opacity(0.0);
+                win.set_visible(false);
                 win.close();
                 closed_any = true;
             }
         }
     }
-    closed_any
+    if closed_any {
+        if let Some(display) = gdk::Display::default() {
+            display.flush();
+        }
+    }
+    closed_visible
 }
 
 /// Launches the fullscreen Live On-Screen RGB/HEX/HSL Color Picker (eyedropper with magnified loupe).
@@ -52,11 +65,17 @@ pub fn start_screen_color_picker(
     });
     let closed_existing = close_windows_by_titles(
         app,
-        &[COLOR_PICKER_TITLE, COLOR_RESULT_TITLE, LIVE_OCR_OVERLAY_TITLE],
+        &[
+            COLOR_PICKER_TITLE,
+            COLOR_RESULT_TITLE,
+            LIVE_OCR_OVERLAY_TITLE,
+            OCR_RESULT_TITLE,
+            OCR_ERROR_TITLE,
+        ],
     );
     if closed_existing {
         let app_c = app.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
             if COLOR_PICKER_LAUNCH_GEN.with(|g| g.get()) == gen {
                 start_screen_color_picker_inner(&app_c, ctx, on_picked);
             }
@@ -432,12 +451,10 @@ fn open_color_result_popup(
     close_btn.add_css_class("suggested-action");
 
     {
-        let w = win.clone();
         let app_c = app.clone();
         let ctx_c = ctx.clone();
         let on_picked_c = on_picked.clone();
         pick_again.connect_clicked(move |_| {
-            w.close();
             start_screen_color_picker(&app_c, ctx_c.clone(), on_picked_c.clone());
         });
     }

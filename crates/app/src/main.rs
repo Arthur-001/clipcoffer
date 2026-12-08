@@ -180,7 +180,7 @@ fn main() -> anyhow::Result<()> {
                     if let Some(m) = main_ref.borrow().as_ref() {
                         if m.window.is_visible() {
                             was_visible = true;
-                            m.window.set_visible(false);
+                            m.hide_window();
                         }
                     }
                     if let Some(s) = shelf_ref.borrow().as_ref() {
@@ -192,7 +192,7 @@ fn main() -> anyhow::Result<()> {
                     let app_d = app_c.clone();
                     let ctx_d = ctx_c.clone();
                     let main_after = main_ref.clone();
-                    let delay_ms = if was_visible { 280 } else { 0 };
+                    let delay_ms = if was_visible { 300 } else { 0 };
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(delay_ms),
                         move || {
@@ -221,7 +221,7 @@ fn main() -> anyhow::Result<()> {
                     if let Some(m) = main_ref.borrow().as_ref() {
                         if m.window.is_visible() {
                             was_visible = true;
-                            m.window.set_visible(false);
+                            m.hide_window();
                         }
                     }
                     if let Some(s) = shelf_ref.borrow().as_ref() {
@@ -233,7 +233,7 @@ fn main() -> anyhow::Result<()> {
                     let app_d = app_c.clone();
                     let ctx_d = ctx_c.clone();
                     let main_after = main_ref.clone();
-                    let delay_ms = if was_visible { 280 } else { 0 };
+                    let delay_ms = if was_visible { 300 } else { 0 };
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(delay_ms),
                         move || {
@@ -679,25 +679,46 @@ fn main() -> anyhow::Result<()> {
                     cb();
                 }
             } else if args.iter().any(|a| a == "--symbols") {
+                if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
+                    shelf.hide_all();
+                }
                 if let Some(main) = main_ctrl.borrow().as_ref() {
                     main.open_symbols_tab();
                 }
             } else if args.iter().any(|a| a == "--toggle-shelf") {
                 if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
+                    if !shelf.is_any_visible() {
+                        if let Some(main) = main_ctrl.borrow().as_ref() {
+                            main.hide_window();
+                        }
+                    }
                     shelf.toggle_visibility();
                 }
             } else if args.iter().any(|a| a == "--toggle") {
                 if let Some(main) = main_ctrl.borrow().as_ref() {
+                    if !main.window.is_visible() {
+                        if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
+                            shelf.hide_all();
+                        }
+                    }
                     main.toggle_visibility();
                 }
             } else if args.iter().any(|a| a == "--background") {
                 // Start silently in system tray
             } else if !is_first || args.iter().any(|a| a == "--show") {
+                if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
+                    shelf.hide_all();
+                }
                 if let Some(main) = main_ctrl.borrow().as_ref() {
                     main.show_and_focus();
                 }
-            } else if let Some(main) = main_ctrl.borrow().as_ref() {
-                main.show_and_focus();
+            } else {
+                if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
+                    shelf.hide_all();
+                }
+                if let Some(main) = main_ctrl.borrow().as_ref() {
+                    main.show_and_focus();
+                }
             }
 
             0

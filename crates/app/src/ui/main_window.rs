@@ -1644,6 +1644,16 @@ impl MainWindowController {
             }
             actions.append(&copy_btn);
 
+            let edit_btn = Button::from_icon_name("document-edit-symbolic");
+            edit_btn.set_tooltip_text(Some("Edit"));
+            edit_btn.add_css_class("flat");
+            {
+                let c = self.clone();
+                let item_clone = item.clone();
+                edit_btn.connect_clicked(move |_| c.open_edit_replacement_dialog(&item_clone));
+            }
+            actions.append(&edit_btn);
+
             let del_btn = Button::from_icon_name("edit-delete-symbolic");
             del_btn.set_tooltip_text(Some("Delete"));
             del_btn.add_css_class("flat");
@@ -1663,6 +1673,126 @@ impl MainWindowController {
             let row = ListBoxRow::builder().child(&card).build();
             self.replacements_list.append(&row);
         }
+    }
+
+    fn open_edit_replacement_dialog(&self, item: &ReplacementItem) {
+        self.set_suppress_auto_hide(true);
+
+        let dlg = adw::Window::builder()
+            .title("Edit Shortcut Replacement")
+            .transient_for(&self.window)
+            .modal(true)
+            .default_width(420)
+            .default_height(300)
+            .build();
+
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        let header = adw::HeaderBar::new();
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(false);
+
+        let cancel_btn = Button::with_label("Cancel");
+        let save_btn = Button::with_label("Save");
+        save_btn.add_css_class("suggested-action");
+        header.pack_start(&cancel_btn);
+        header.pack_end(&save_btn);
+        root.append(&header);
+
+        let body = GtkBox::new(Orientation::Vertical, 10);
+        body.set_margin_start(14);
+        body.set_margin_end(14);
+        body.set_margin_top(12);
+        body.set_margin_bottom(14);
+
+        let top_bar = GtkBox::new(Orientation::Horizontal, 8);
+        let sc_entry = Entry::builder()
+            .placeholder_text("Shortcut")
+            .text(&item.shortcut)
+            .hexpand(true)
+            .build();
+        let sec_check = CheckButton::with_label("Secret");
+        sec_check.set_active(item.is_secret);
+        top_bar.append(&sc_entry);
+        top_bar.append(&sec_check);
+        body.append(&top_bar);
+
+        let val_view = TextView::builder()
+            .wrap_mode(WrapMode::WordChar)
+            .accepts_tab(false)
+            .left_margin(6)
+            .right_margin(6)
+            .top_margin(4)
+            .bottom_margin(4)
+            .build();
+        val_view.add_css_class("cc-textarea");
+        val_view.buffer().set_text(&item.content);
+
+        let val_scroll = ScrolledWindow::builder()
+            .vexpand(true)
+            .hexpand(true)
+            .min_content_height(140)
+            .child(&val_view)
+            .build();
+        val_scroll.add_css_class("cc-textarea-wrap");
+        body.append(&val_scroll);
+
+        root.append(&body);
+        dlg.set_content(Some(&root));
+
+        {
+            let c = self.clone();
+            dlg.connect_close_request(move |_| {
+                c.set_suppress_auto_hide(false);
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let d = dlg.clone();
+            let c = self.clone();
+            cancel_btn.connect_clicked(move |_| {
+                c.set_suppress_auto_hide(false);
+                d.close();
+            });
+        }
+        {
+            let d = dlg.clone();
+            let c = self.clone();
+            let id = item.id;
+            save_btn.connect_clicked(move |_| {
+                let shortcut = sc_entry.text().trim().to_string();
+                let buf = val_view.buffer();
+                let content = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                let is_secret = sec_check.is_active();
+                if shortcut.is_empty() || content.is_empty() {
+                    c.show_toast("Shortcut and text are required");
+                    return;
+                }
+                if shortcut.chars().any(char::is_whitespace) {
+                    c.show_toast("Shortcut must be a single word with no spaces");
+                    return;
+                }
+                let res = c
+                    .ctx
+                    .db
+                    .lock()
+                    .ok()
+                    .map(|db| db.update_replacement(id, &shortcut, &content, is_secret));
+                match res {
+                    Some(Ok(())) => {
+                        c.set_suppress_auto_hide(false);
+                        d.close();
+                        c.reload_replacements();
+                        c.show_toast("Updated replacement");
+                    }
+                    Some(Err(e)) => c.show_toast(&format!("Error: {e}")),
+                    None => {}
+                }
+            });
+        }
+
+        dlg.present();
     }
 
     fn activate_first_match(&self) {

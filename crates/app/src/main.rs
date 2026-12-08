@@ -517,19 +517,26 @@ fn main() -> anyhow::Result<()> {
                         guard_exp.mark_written(expanded.text.as_bytes());
                         if let Some(display) = gdk::Display::default() {
                             display.clipboard().set_text(&expanded.text);
+                            display.flush();
                         }
                         let flag = self_expanding.clone();
                         let backspaces = trigger.backspaces;
                         let cursor_steps = expanded.cursor_back_steps;
-                        std::thread::spawn(move || {
-                            if let Err(err) =
-                                replace_typed_shortcut(session, backspaces, cursor_steps)
-                            {
-                                tracing::warn!("Shortcut expansion failed: {err}");
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(80));
-                            flag.store(false, Ordering::SeqCst);
-                        });
+                        tracing::info!("Expanding shortcut ({backspaces} backspaces)");
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(35),
+                            move || {
+                                std::thread::spawn(move || {
+                                    if let Err(err) =
+                                        replace_typed_shortcut(session, backspaces, cursor_steps)
+                                    {
+                                        tracing::warn!("Shortcut expansion failed: {err}");
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(80));
+                                    flag.store(false, Ordering::SeqCst);
+                                });
+                            },
+                        );
                     }
                 });
             }

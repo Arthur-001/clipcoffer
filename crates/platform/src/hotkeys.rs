@@ -462,14 +462,19 @@ pub fn pin_window_on_top_by_title(session: SessionType, title: &'static str) {
         return;
     }
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(45));
-        let _ = pin_windows_on_top_x11(title);
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        let _ = pin_windows_on_top_x11(title);
+        for delay in [40u64, 100, 220, 450, 800] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if pin_windows_on_top_x11(title).unwrap_or(false) {
+                // Re-apply once more shortly after in case the WM resets stacking during map animation
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let _ = pin_windows_on_top_x11(title);
+                break;
+            }
+        }
     });
 }
 
-fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<()> {
+fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<bool> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
 
@@ -485,6 +490,8 @@ fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<()> {
         .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)?
         .reply()?;
     let my_pid = std::process::id();
+    let mut found = false;
+    let mut all_above = true;
 
     if let Some(windows) = prop.value32() {
         for win in windows {
@@ -502,13 +509,21 @@ fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<()> {
                 .ok()
                 .and_then(|c| c.reply().ok())
                 .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                })
                 .unwrap_or_default();
             if title != target_title {
                 continue;
             }
+            found = true;
 
             let desktop_ev =
-                ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
+                ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 1, 0, 0, 0]);
             let _ = conn.send_event(
                 false,
                 root,
@@ -516,7 +531,7 @@ fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<()> {
                 desktop_ev,
             );
 
-            let above_ev = ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 2, 0]);
+            let above_ev = ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 1, 0]);
             let _ = conn.send_event(
                 false,
                 root,
@@ -525,10 +540,20 @@ fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<()> {
             );
 
             let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+
+            let has_above = conn
+                .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 32)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().map(|mut atoms| atoms.any(|a| a == above_atom)))
+                .unwrap_or(false);
+            if !has_above {
+                all_above = false;
+            }
         }
     }
     conn.flush()?;
-    Ok(())
+    Ok(found && all_above)
 }
 
 /// Returns `(wm_class_lowercase, wm_title)` of the top-level X11 application window currently

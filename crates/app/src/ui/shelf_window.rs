@@ -924,6 +924,13 @@ impl ShelfCardWindow {
             expanded_close.connect_clicked(move |_| c.dismiss(&on_empty));
         }
 
+        {
+            let session = card.ctx.session;
+            card.window.connect_map(move |_| {
+                pin_shelf_cards_on_top(session);
+            });
+        }
+
         card.rebuild_ui();
         card
     }

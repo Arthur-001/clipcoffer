@@ -155,6 +155,16 @@ where
                 if self_expanding.load(Ordering::SeqCst) {
                     continue;
                 }
+                if shift_down || ctrl_down || alt_down || super_down {
+                    if let Ok(Ok(ptr)) = conn.query_pointer(root).map(|c| c.reply()) {
+                        use x11rb::protocol::xproto::KeyButMask;
+                        let m = ptr.mask;
+                        shift_down = m.contains(KeyButMask::SHIFT);
+                        ctrl_down = m.contains(KeyButMask::CONTROL);
+                        alt_down = m.contains(KeyButMask::MOD1);
+                        super_down = m.contains(KeyButMask::MOD4);
+                    }
+                }
                 if ctrl_down || alt_down || super_down {
                     typed_buf.clear();
                     continue;

@@ -1028,7 +1028,7 @@ impl MainWindowController {
     }
 
     pub fn toggle_visibility(&self) {
-        if self.window.is_visible() && self.window.is_active() {
+        if self.window.is_visible() {
             self.window.set_visible(false);
         } else {
             self.show_and_focus();
@@ -1417,7 +1417,7 @@ impl MainWindowController {
                 });
                 actions.append(&save_btn);
             }
-        } else if item.html_content.is_some() {
+        } else if item.item_type == ClipboardItemType::Text || item.html_content.is_some() {
             let plain_btn = Button::from_icon_name("edit-paste-symbolic");
             plain_btn.set_tooltip_text(Some("Paste as unformatted plain text"));
             plain_btn.add_css_class("flat");

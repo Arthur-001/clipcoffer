@@ -13,9 +13,32 @@ use tracing_subscriber::EnvFilter;
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024; // 5 MB
 const CURRENT_LOG_NAME: &str = "clipcoffer.log";
 const PREV_LOG_NAME: &str = "clipcoffer.log.1";
+const VERSION_FILE_NAME: &str = ".version";
 
 pub fn log_dir() -> PathBuf {
     app_data_dir().join("logs")
+}
+
+/// Cleans existing log files whenever the running application version differs from
+/// the version recorded in `logs/.version` (covers upgrades, downgrades, and first run).
+pub fn clean_logs_if_version_changed(dir: &Path, current_version: &str) -> bool {
+    let version_path = dir.join(VERSION_FILE_NAME);
+    let recorded = fs::read_to_string(&version_path)
+        .ok()
+        .map(|s| s.trim().to_string());
+    if recorded.as_deref() == Some(current_version) {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() && entry.file_name().to_string_lossy() != VERSION_FILE_NAME {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = fs::write(&version_path, current_version);
+    true
 }
 
 fn prune_extra_log_files(dir: &Path) {
@@ -25,7 +48,10 @@ fn prune_extra_log_files(dir: &Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str != CURRENT_LOG_NAME && name_str != PREV_LOG_NAME {
+        if name_str != CURRENT_LOG_NAME
+            && name_str != PREV_LOG_NAME
+            && name_str != VERSION_FILE_NAME
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -40,6 +66,7 @@ struct RotatingState {
 impl RotatingState {
     fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&dir);
+        clean_logs_if_version_changed(&dir, env!("CARGO_PKG_VERSION"));
         prune_extra_log_files(&dir);
         let current_path = dir.join(CURRENT_LOG_NAME);
         let current_size = fs::metadata(&current_path).map(|m| m.len()).unwrap_or(0);
@@ -280,4 +307,42 @@ pub fn export_logs_zip(dest: &Path) -> anyhow::Result<usize> {
     out.flush()?;
 
     Ok(entries.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_logs_when_version_changes_and_preserves_same_version() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipcoffer_log_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CURRENT_LOG_NAME), b"old log").unwrap();
+        fs::write(dir.join(PREV_LOG_NAME), b"older log").unwrap();
+
+        // First run with no .version file: cleans old logs and records version
+        assert!(clean_logs_if_version_changed(&dir, "1.0.3"));
+        assert!(!dir.join(CURRENT_LOG_NAME).exists());
+        assert!(!dir.join(PREV_LOG_NAME).exists());
+        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE_NAME)).unwrap(), "1.0.3");
+
+        // Write new logs for 1.0.3; same version should NOT clean them
+        fs::write(dir.join(CURRENT_LOG_NAME), b"v1.0.3 log").unwrap();
+        assert!(!clean_logs_if_version_changed(&dir, "1.0.3"));
+        assert_eq!(fs::read_to_string(dir.join(CURRENT_LOG_NAME)).unwrap(), "v1.0.3 log");
+
+        // Changing version (e.g. downgrade or next upgrade) cleans logs again
+        assert!(clean_logs_if_version_changed(&dir, "1.0.2"));
+        assert!(!dir.join(CURRENT_LOG_NAME).exists());
+        assert_eq!(fs::read_to_string(dir.join(VERSION_FILE_NAME)).unwrap(), "1.0.2");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

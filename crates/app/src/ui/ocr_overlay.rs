@@ -5,22 +5,77 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DrawingArea, DropDown, EventControllerKey, EventControllerMotion,
-    GestureClick, Label, Orientation, ScrolledWindow, StringList, TextView, ToggleButton, WrapMode,
+    Align, Box as GtkBox, Button, CheckButton, DrawingArea, EventControllerKey,
+    EventControllerMotion, GestureClick, Label, MenuButton, Orientation, Popover, ScrolledWindow,
+    TextView, ToggleButton, WrapMode,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use clipcoffer_core::ocr::{list_installed_languages, run_ocr_on_image_bytes, OCR_LANGUAGES};
+use clipcoffer_platform::hotkeys::activate_and_raise_window_by_title;
 use clipcoffer_platform::paste::simulate_paste;
 use clipcoffer_platform::screenshot::{capture_full_screen, CapturedScreen};
 
 use crate::state::AppContext;
 
+const LIVE_OCR_TITLE: &str = "ClipCoffer Live OCR";
+const OCR_RESULT_TITLE: &str = "ClipCoffer — OCR Text Extractor";
+
+fn close_windows_by_titles(app: &adw::Application, titles: &[&str]) -> bool {
+    let mut closed_any = false;
+    for win in app.windows() {
+        if let Some(t) = win.title() {
+            if titles.contains(&t.as_str()) {
+                win.close();
+                closed_any = true;
+            }
+        }
+    }
+    closed_any
+}
+
+fn short_ocr_code(code: &str) -> &str {
+    match code {
+        "eng" => "en",
+        other => other,
+    }
+}
+
+fn format_lang_button_label(selected: &[String], installed: &[String]) -> String {
+    if installed.len() > 1 && selected.len() == installed.len() {
+        return "Installed Languages".to_string();
+    }
+    if selected.is_empty() {
+        return "en".to_string();
+    }
+    selected
+        .iter()
+        .map(|c| short_ocr_code(c))
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// Launches the fullscreen Live Screen Region OCR overlay.
 /// Captures the screen, lets the user drag a selection box, crops to PNG, runs local Tesseract OCR,
 /// and opens the OCR Result dialog with language switcher + Copy/Paste actions.
 pub fn start_live_screen_ocr(app: &adw::Application, ctx: AppContext, on_copied: Rc<dyn Fn(String)>) {
+    let closed_existing = close_windows_by_titles(app, &[LIVE_OCR_TITLE, OCR_RESULT_TITLE]);
+    if closed_existing {
+        let app_c = app.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+            start_live_screen_ocr_inner(&app_c, ctx, on_copied);
+        });
+    } else {
+        start_live_screen_ocr_inner(app, ctx, on_copied);
+    }
+}
+
+fn start_live_screen_ocr_inner(
+    app: &adw::Application,
+    ctx: AppContext,
+    on_copied: Rc<dyn Fn(String)>,
+) {
     tracing::info!("Starting Live Screen Region OCR (session={})", ctx.session.as_str());
 
     let screen = match capture_full_screen(ctx.session) {
@@ -42,7 +97,7 @@ pub fn start_live_screen_ocr(app: &adw::Application, ctx: AppContext, on_copied:
 
     let overlay = adw::ApplicationWindow::builder()
         .application(app)
-        .title("ClipCoffer Live OCR")
+        .title(LIVE_OCR_TITLE)
         .decorated(false)
         .resizable(false)
         .build();
@@ -230,6 +285,7 @@ pub fn start_live_screen_ocr(app: &adw::Application, ctx: AppContext, on_copied:
     }
 
     overlay.present();
+    activate_and_raise_window_by_title(ctx.session, LIVE_OCR_TITLE);
 }
 
 /// Runs OCR on any PNG/image bytes (from Live Screen OCR, Clipboard History, or Drop Shelf)
@@ -241,6 +297,8 @@ pub fn open_ocr_result_dialog(
     clipboard_item_id: Option<String>,
     on_copied: Rc<dyn Fn(String)>,
 ) {
+    close_windows_by_titles(app, &[OCR_RESULT_TITLE]);
+
     let settings = ctx.settings();
     let initial_langs = if settings.ocr_active_langs.is_empty() {
         vec![settings.ocr_default_lang.clone()]
@@ -250,7 +308,7 @@ pub fn open_ocr_result_dialog(
 
     let win = adw::ApplicationWindow::builder()
         .application(app)
-        .title("ClipCoffer — OCR Text Extractor")
+        .title(OCR_RESULT_TITLE)
         .default_width(520)
         .default_height(380)
         .build();
@@ -276,28 +334,116 @@ pub fn open_ocr_result_dialog(
     top_bar.append(&title_lbl);
 
     let installed = list_installed_languages();
-    let mut lang_options: Vec<(String, Vec<String>)> = Vec::new();
-    let active_label = format!("Active ({})", initial_langs.join("+"));
-    lang_options.push((active_label, initial_langs.clone()));
+    let mut initial_selected: Vec<String> = initial_langs
+        .iter()
+        .filter(|c| installed.contains(c))
+        .cloned()
+        .collect();
+    if initial_selected.is_empty() {
+        if installed.iter().any(|c| c == "eng") {
+            initial_selected.push("eng".to_string());
+        } else if let Some(first) = installed.first() {
+            initial_selected.push(first.clone());
+        } else {
+            initial_selected = initial_langs.clone();
+        }
+    }
+
+    let selected_langs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(initial_selected.clone()));
+    let lang_menu_btn = MenuButton::builder()
+        .label(&format_lang_button_label(&initial_selected, &installed))
+        .build();
+    let lang_popover = Popover::new();
+    let lang_list_box = GtkBox::new(Orientation::Vertical, 4);
+    lang_list_box.set_margin_top(6);
+    lang_list_box.set_margin_bottom(6);
+    lang_list_box.set_margin_start(8);
+    lang_list_box.set_margin_end(8);
+
+    let suppressing_toggles = Rc::new(Cell::new(false));
+    let lang_checks: Rc<RefCell<Vec<(String, CheckButton)>>> = Rc::new(RefCell::new(Vec::new()));
+    let all_check_opt: Rc<RefCell<Option<CheckButton>>> = Rc::new(RefCell::new(None));
+
+    if installed.len() > 1 {
+        let all_cb = CheckButton::with_label("Installed Languages");
+        all_cb.set_active(initial_selected.len() == installed.len());
+        *all_check_opt.borrow_mut() = Some(all_cb.clone());
+        lang_list_box.append(&all_cb);
+    }
+
     for code in &installed {
         let pretty = OCR_LANGUAGES
             .iter()
             .find(|l| l.code == code)
-            .map(|l| format!("{} ({})", l.name, l.code))
+            .map(|l| l.name.to_string())
             .unwrap_or_else(|| code.clone());
-        lang_options.push((pretty, vec![code.clone()]));
-    }
-    if installed.len() > 1 {
-        lang_options.push((
-            format!("All Installed ({})", installed.join("+")),
-            installed.clone(),
-        ));
+        let cb = CheckButton::with_label(&pretty);
+        cb.set_active(initial_selected.contains(code));
+        lang_list_box.append(&cb);
+        lang_checks.borrow_mut().push((code.clone(), cb));
     }
 
-    let option_labels: Vec<&str> = lang_options.iter().map(|(l, _)| l.as_str()).collect();
-    let lang_dropdown = DropDown::new(Some(StringList::new(&option_labels)), gtk4::Expression::NONE);
-    lang_dropdown.set_selected(0);
-    top_bar.append(&lang_dropdown);
+    let sync_selection: Rc<dyn Fn()> = {
+        let checks = lang_checks.clone();
+        let sel = selected_langs.clone();
+        let inst = installed.clone();
+        let btn = lang_menu_btn.clone();
+        let all_cb_ref = all_check_opt.clone();
+        let sup = suppressing_toggles.clone();
+        Rc::new(move || {
+            let next: Vec<String> = checks
+                .borrow()
+                .iter()
+                .filter(|(_, cb)| cb.is_active())
+                .map(|(code, _)| code.clone())
+                .collect();
+            btn.set_label(&format_lang_button_label(&next, &inst));
+            if let Some(ref all_cb) = *all_cb_ref.borrow() {
+                sup.set(true);
+                all_cb.set_active(inst.len() > 1 && next.len() == inst.len());
+                sup.set(false);
+            }
+            *sel.borrow_mut() = next;
+        })
+    };
+
+    if let Some(ref all_cb) = *all_check_opt.borrow() {
+        let sup = suppressing_toggles.clone();
+        let checks = lang_checks.clone();
+        let sync = sync_selection.clone();
+        all_cb.connect_toggled(move |b| {
+            if sup.get() {
+                return;
+            }
+            let active = b.is_active();
+            sup.set(true);
+            for (_, cb) in checks.borrow().iter() {
+                cb.set_active(active);
+            }
+            sup.set(false);
+            sync();
+        });
+    }
+
+    for (_, cb) in lang_checks.borrow().iter() {
+        let sup = suppressing_toggles.clone();
+        let sync = sync_selection.clone();
+        cb.connect_toggled(move |_| {
+            if sup.get() {
+                return;
+            }
+            sync();
+        });
+    }
+
+    let lang_scroll = ScrolledWindow::builder()
+        .max_content_height(260)
+        .propagate_natural_height(true)
+        .child(&lang_list_box)
+        .build();
+    lang_popover.set_child(Some(&lang_scroll));
+    lang_menu_btn.set_popover(Some(&lang_popover));
+    top_bar.append(&lang_menu_btn);
 
     let rerun_btn = Button::with_label("Re-run");
     rerun_btn.add_css_class("flat");
@@ -350,7 +496,6 @@ pub fn open_ocr_result_dialog(
     win.set_content(Some(&surface));
 
     let img_rc = Rc::new(image_bytes);
-    let lang_opts_rc = Rc::new(lang_options);
     let item_id_rc = Rc::new(clipboard_item_id);
     let raw_extracted = Rc::new(RefCell::new(String::new()));
 
@@ -456,17 +601,19 @@ pub fn open_ocr_result_dialog(
     };
 
     // Trigger initial extraction
-    run_extraction(initial_langs, true);
+    run_extraction(initial_selected, true);
 
     // Re-run button
     {
-        let dd = lang_dropdown.clone();
-        let opts = lang_opts_rc.clone();
+        let sel = selected_langs.clone();
+        let fallback = initial_langs.clone();
         let run_fn = run_extraction.clone();
         rerun_btn.connect_clicked(move |_| {
-            let idx = dd.selected() as usize;
-            if let Some((_, langs)) = opts.get(idx) {
-                run_fn(langs.clone(), true);
+            let langs = sel.borrow().clone();
+            if langs.is_empty() {
+                run_fn(fallback.clone(), true);
+            } else {
+                run_fn(langs, true);
             }
         });
     }
@@ -531,6 +678,7 @@ pub fn open_ocr_result_dialog(
     }
 
     win.present();
+    activate_and_raise_window_by_title(ctx.session, OCR_RESULT_TITLE);
 }
 
 fn show_ocr_error_dialog(app: &adw::Application, message: &str) {

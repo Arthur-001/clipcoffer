@@ -13,12 +13,45 @@ use libadwaita::prelude::*;
 
 use clipcoffer_core::content::{format_hex, format_hsl, format_rgb};
 use clipcoffer_core::{ClipboardItemType, NewClipboardItem};
+use clipcoffer_platform::hotkeys::activate_and_raise_window_by_title;
 use clipcoffer_platform::screenshot::capture_full_screen;
 
 use crate::state::AppContext;
 
+const COLOR_PICKER_TITLE: &str = "ClipCoffer Color Picker";
+const COLOR_RESULT_TITLE: &str = "Color Picked";
+
+fn close_windows_by_titles(app: &adw::Application, titles: &[&str]) -> bool {
+    let mut closed_any = false;
+    for win in app.windows() {
+        if let Some(t) = win.title() {
+            if titles.contains(&t.as_str()) {
+                win.close();
+                closed_any = true;
+            }
+        }
+    }
+    closed_any
+}
+
 /// Launches the fullscreen Live On-Screen RGB/HEX/HSL Color Picker (eyedropper with magnified loupe).
 pub fn start_screen_color_picker(
+    app: &adw::Application,
+    ctx: AppContext,
+    on_picked: Rc<dyn Fn(String)>,
+) {
+    let closed_existing = close_windows_by_titles(app, &[COLOR_PICKER_TITLE, COLOR_RESULT_TITLE]);
+    if closed_existing {
+        let app_c = app.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+            start_screen_color_picker_inner(&app_c, ctx, on_picked);
+        });
+    } else {
+        start_screen_color_picker_inner(app, ctx, on_picked);
+    }
+}
+
+fn start_screen_color_picker_inner(
     app: &adw::Application,
     ctx: AppContext,
     on_picked: Rc<dyn Fn(String)>,
@@ -53,7 +86,7 @@ pub fn start_screen_color_picker(
 
     let overlay = adw::ApplicationWindow::builder()
         .application(app)
-        .title("ClipCoffer Color Picker")
+        .title(COLOR_PICKER_TITLE)
         .decorated(false)
         .resizable(false)
         .build();
@@ -298,6 +331,7 @@ pub fn start_screen_color_picker(
     }
 
     overlay.present();
+    activate_and_raise_window_by_title(ctx.session, COLOR_PICKER_TITLE);
 }
 
 fn open_color_result_popup(
@@ -306,13 +340,15 @@ fn open_color_result_popup(
     (r, g, b): (u8, u8, u8),
     on_picked: Rc<dyn Fn(String)>,
 ) {
+    close_windows_by_titles(app, &[COLOR_RESULT_TITLE]);
+
     let hex = format_hex(r, g, b);
     let rgb = format_rgb(r, g, b);
     let hsl = format_hsl(r, g, b);
 
     let win = adw::ApplicationWindow::builder()
         .application(app)
-        .title("Color Picked")
+        .title(COLOR_RESULT_TITLE)
         .default_width(340)
         .default_height(210)
         .resizable(false)
@@ -401,4 +437,5 @@ fn open_color_result_popup(
     surface.append(&root);
     win.set_content(Some(&surface));
     win.present();
+    activate_and_raise_window_by_title(ctx.session, COLOR_RESULT_TITLE);
 }

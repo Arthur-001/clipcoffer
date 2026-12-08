@@ -117,7 +117,11 @@ fn main() -> anyhow::Result<()> {
 
             let db = Arc::new(Mutex::new(database));
             let session = SessionType::detect();
-            tracing::info!(session = session.as_str(), "Starting ClipCoffer");
+            tracing::info!(
+                version = env!("CARGO_PKG_VERSION"),
+                session = session.as_str(),
+                "Starting ClipCoffer"
+            );
 
             // Keep resident process alive even when all windows are hidden in the tray
             *hold_guard.borrow_mut() = Some(app.hold());

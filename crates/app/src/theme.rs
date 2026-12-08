@@ -124,12 +124,12 @@ pub fn build_css(
     format!(
         r#"
 window.clipcoffer-main {{
-    background: transparent;
+    background: linear-gradient(155deg, rgba({m_from}, {mo:.2}), rgba({m_to}, {mo:.2}));
     color: {main_fg};
 }}
 
 .cc-main-surface {{
-    background: linear-gradient(155deg, rgba({m_from}, {mo:.2}), rgba({m_to}, {mo:.2}));
+    background: transparent;
 }}
 
 .cc-dialog-surface {{
@@ -221,7 +221,6 @@ textview.cc-textarea text {{
     border-radius: 12px;
     padding: 10px 12px;
     margin: 4px 10px;
-    transition: background 120ms ease, border-color 120ms ease;
 }}
 
 .cc-card:hover {{

@@ -20,7 +20,9 @@ use clipcoffer_core::content::{extract_url_domain, fuzzy_filter_items, parse_col
 use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
-use clipcoffer_platform::hotkeys::{cancel_x11_presentation, present_x11_window_in_area};
+use clipcoffer_platform::hotkeys::{
+    prepare_x11_window_before_present, stick_windows_to_all_workspaces,
+};
 use clipcoffer_platform::paste::simulate_paste;
 
 use crate::state::AppContext;
@@ -66,7 +68,7 @@ pub struct MainWindowController {
     revealed_secrets: Rc<RefCell<HashSet<i64>>>,
     current_items: Rc<RefCell<Vec<ClipboardItem>>>,
     current_replacements: Rc<RefCell<Vec<ReplacementItem>>>,
-    image_cache: Rc<RefCell<HashMap<String, gdk::Texture>>>,
+    image_cache: Rc<RefCell<HashMap<(String, i32), (gdk::Texture, i32, i32)>>>,
     history_dirty: Rc<Cell<bool>>,
     replacements_dirty: Rc<Cell<bool>>,
     suppress_search_reload: Rc<Cell<bool>>,
@@ -311,6 +313,8 @@ impl MainWindowController {
         // --- Stack: History, Replacements & Symbols ---
         let stack = Stack::new();
         stack.set_vexpand(true);
+        stack.set_hhomogeneous(false);
+        stack.set_vhomogeneous(false);
 
         // 1) History List
         let history_list = ListBox::new();
@@ -318,6 +322,8 @@ impl MainWindowController {
         history_list.set_activate_on_single_click(true);
 
         let history_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
             .vexpand(true)
             .hexpand(true)
             .child(&history_list)
@@ -372,6 +378,8 @@ impl MainWindowController {
         replacements_list.set_selection_mode(SelectionMode::Single);
         replacements_list.set_activate_on_single_click(true);
         let repl_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
             .vexpand(true)
             .hexpand(true)
             .child(&replacements_list)
@@ -488,15 +496,30 @@ impl MainWindowController {
             paste_stack: Rc::new(RefCell::new(Vec::new())),
         };
 
-        // 3) Persistent (Non-Closing) Emoji & Math Symbols Panel
-        {
+        // 3) Persistent (Non-Closing) Emoji & Math Symbols Panel (built lazily on first visit
+        //    so startup and Clipboard History opens don't lay out 1,800+ hidden emoji buttons)
+        let symbols_placeholder = GtkBox::new(Orientation::Vertical, 0);
+        symbols_placeholder.set_vexpand(true);
+        symbols_placeholder.set_hexpand(true);
+        stack.add_named(&symbols_placeholder, Some("symbols"));
+        let symbols_initialized = Rc::new(Cell::new(false));
+        let ensure_symbols_built: Rc<dyn Fn()> = {
+            let init = symbols_initialized.clone();
+            let holder = symbols_placeholder.clone();
+            let ctx_sym = ctx.clone();
             let c_reload = controller.clone();
-            let symbols_widget = build_symbols_picker_widget(
-                ctx.clone(),
-                Rc::new(move || c_reload.reload_history()),
-            );
-            stack.add_named(&symbols_widget, Some("symbols"));
-        }
+            Rc::new(move || {
+                if init.replace(true) {
+                    return;
+                }
+                let c_inner = c_reload.clone();
+                let symbols_widget = build_symbols_picker_widget(
+                    ctx_sym.clone(),
+                    Rc::new(move || c_inner.reload_history()),
+                );
+                holder.append(&symbols_widget);
+            })
+        };
 
         // --- Wire Signals ---
         {
@@ -535,8 +558,10 @@ impl MainWindowController {
             let c = controller.clone();
             let sw = search_wrap.clone();
             let fr = filter_row.clone();
+            let ensure_sym = ensure_symbols_built.clone();
             symbols_tab.connect_toggled(move |btn| {
                 if btn.is_active() {
+                    ensure_sym();
                     c.stack.set_visible_child_name("symbols");
                     sw.set_visible(false);
                     fr.set_visible(false);
@@ -1023,7 +1048,6 @@ impl MainWindowController {
     }
 
     pub fn hide_window(&self) {
-        cancel_x11_presentation();
         if self.window.is_visible() {
             self.window.set_visible(false);
         }
@@ -1064,24 +1088,36 @@ impl MainWindowController {
             self.reload_history();
         }
 
-        let monitor_rect = gdk::Display::default()
-            .and_then(|d| d.monitors().item(0))
-            .and_then(|obj| obj.downcast::<gdk::Monitor>().ok())
-            .map(|m| {
-                let g = m.geometry();
-                (g.x(), g.y(), g.width(), g.height())
-            });
-
-        self.window.present();
-        present_x11_window_in_area(
-            self.ctx.session,
-            APP_NAME,
-            settings.center_window,
-            monitor_rect,
-        );
         if self.stack.visible_child_name().as_deref() != Some("symbols") {
             self.search_entry.grab_focus();
         }
+
+        if settings.center_window {
+            if !self.window.is_realized() {
+                gtk4::prelude::WidgetExt::realize(&self.window);
+            }
+
+            let mut monitors: Vec<(i32, i32, i32, i32)> = Vec::new();
+            if let Some(display) = gdk::Display::default() {
+                let list = display.monitors();
+                for i in 0..list.n_items() {
+                    if let Some(m) = list.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()) {
+                        let g = m.geometry();
+                        monitors.push((g.x(), g.y(), g.width(), g.height()));
+                    }
+                }
+            }
+
+            prepare_x11_window_before_present(
+                self.ctx.session,
+                APP_NAME,
+                true,
+                target_size,
+                &monitors,
+            );
+        }
+        self.window.present();
+        stick_windows_to_all_workspaces(self.ctx.session);
     }
 
     pub fn show_toast(&self, msg: &str) {
@@ -1177,7 +1213,7 @@ impl MainWindowController {
             let live_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
             self.image_cache
                 .borrow_mut()
-                .retain(|id, _| live_ids.contains(id.as_str()));
+                .retain(|(id, _), _| live_ids.contains(id.as_str()));
         }
     }
 
@@ -1268,25 +1304,25 @@ impl MainWindowController {
 
         match item.item_type {
             ClipboardItemType::Image => {
-                let cached_tex = self.image_cache.borrow().get(&item.id).cloned();
-                let tex = cached_tex.or_else(|| {
+                let img_sz = self.ctx.settings().clipboard_image_size.clamp(40, 200);
+                let cache_key = (item.id.clone(), img_sz);
+                let cached = self.image_cache.borrow().get(&cache_key).cloned();
+                let thumb = cached.or_else(|| {
                     item.image_bytes.as_ref().and_then(|bytes| {
-                        gdk::Texture::from_bytes(&glib::Bytes::from(bytes))
-                            .ok()
-                            .map(|t| {
-                                self.image_cache
-                                    .borrow_mut()
-                                    .insert(item.id.clone(), t.clone());
-                                t
-                            })
+                        build_cached_thumbnail(bytes, img_sz).map(|entry| {
+                            self.image_cache
+                                .borrow_mut()
+                                .insert(cache_key, entry.clone());
+                            entry
+                        })
                     })
                 });
-                if let Some(tex) = tex {
+                if let Some((tex, tw, th)) = thumb {
                     let pic = Picture::for_paintable(&tex);
-                    pic.set_can_shrink(true);
-                    let img_sz = self.ctx.settings().clipboard_image_size.clamp(40, 200);
-                    pic.set_size_request(-1, img_sz);
+                    pic.set_can_shrink(false);
+                    pic.set_size_request(tw, th);
                     pic.set_halign(Align::Start);
+                    pic.set_valign(Align::Center);
                     content_box.append(&pic);
                 }
                 let lbl = Label::new(Some(item.preview.as_deref().unwrap_or("Image")));
@@ -2103,6 +2139,29 @@ impl MainWindowController {
             self.stack_hud.set_visible(false);
         }
     }
+}
+
+fn build_cached_thumbnail(bytes: &[u8], target_h: i32) -> Option<(gdk::Texture, i32, i32)> {
+    let max_h = target_h.clamp(40, 200) as u32;
+    let max_w = (max_h * 3).max(240);
+    if let Ok(img) = image::load_from_memory(bytes) {
+        let thumb = if img.height() > max_h || img.width() > max_w {
+            img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgba = thumb.to_rgba8();
+        let w = rgba.width().max(1) as i32;
+        let h = rgba.height().max(1) as i32;
+        let stride = (w as usize) * 4;
+        let gbytes = glib::Bytes::from_owned(rgba.into_raw());
+        let mem = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &gbytes, stride);
+        return Some((mem.upcast::<gdk::Texture>(), w, h));
+    }
+    let tex = gdk::Texture::from_bytes(&glib::Bytes::from(bytes)).ok()?;
+    let tw = tex.width().clamp(40, max_w as i32);
+    let th = tex.height().clamp(40, max_h as i32);
+    Some((tex, tw, th))
 }
 
 fn format_timestamp(ts_millis: i64) -> String {

@@ -10,6 +10,7 @@ use x11rb::protocol::xproto::{
     ModMask, StackMode,
 };
 use x11rb::protocol::Event;
+use x11rb::wrapper::ConnectionExt as _;
 
 use crate::session::SessionType;
 
@@ -191,16 +192,13 @@ pub fn register_hotkeys(
     )
 }
 
-fn run_x11_hotkeys(
-    spec: HotkeyBindings,
-    tx: mpsc::UnboundedSender<HotkeyAction>,
-    stop: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
-    let (conn, screen_num) = x11rb::connect(None)?;
-    let root = conn.setup().roots[screen_num].root;
-
-    let min_kc = conn.setup().min_keycode;
-    let max_kc = conn.setup().max_keycode;
+fn bind_x11_shortcuts(
+    conn: &impl Connection,
+    root: u32,
+    min_kc: u8,
+    max_kc: u8,
+    spec: &HotkeyBindings,
+) -> anyhow::Result<Vec<(u8, u16, bool, HotkeyAction)>> {
     let mapping = conn
         .get_keyboard_mapping(min_kc, max_kc - min_kc + 1)?
         .reply()?;
@@ -218,17 +216,53 @@ fn run_x11_hotkeys(
         let Some(raw) = maybe_spec.map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        if let Ok(parsed) = ParsedShortcut::parse(raw) {
-            if let Some(kc) = find_keycode(&mapping, min_kc, &parsed.key) {
-                let mask = parsed.x11_mod_mask();
-                grab_shortcut_variants(&conn, root, kc, mask, parsed.alt)?;
-                bindings.push((kc, mask, parsed.alt, action));
-                tracing::info!("X11 {label} hotkey registered: {raw} (keycode {kc})");
+        match ParsedShortcut::parse(raw) {
+            Ok(parsed) => {
+                if let Some(kc) = find_keycode(&mapping, min_kc, &parsed.key) {
+                    let mask = parsed.x11_mod_mask();
+                    grab_shortcut_variants(conn, root, kc, mask, parsed.alt)?;
+                    bindings.push((kc, mask, parsed.alt, action));
+                    tracing::info!("X11 {label} hotkey registered: {raw} (keycode {kc})");
+                } else {
+                    tracing::warn!(
+                        "X11 {label} hotkey '{raw}' could not be mapped to a keycode; skipping"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!("X11 {label} hotkey '{raw}' is invalid ({err}); skipping");
             }
         }
     }
 
     conn.flush()?;
+    Ok(bindings)
+}
+
+fn ungrab_x11_shortcuts(
+    conn: &impl Connection,
+    root: u32,
+    bindings: &[(u8, u16, bool, HotkeyAction)],
+) {
+    for (kc, mask, has_alt, _) in bindings {
+        for mod_variant in alt_and_lock_variants(*mask, *has_alt) {
+            let _ = conn.ungrab_key(*kc, root, mod_variant.into());
+        }
+    }
+    let _ = conn.flush();
+}
+
+fn run_x11_hotkeys(
+    spec: HotkeyBindings,
+    tx: mpsc::UnboundedSender<HotkeyAction>,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+    let min_kc = conn.setup().min_keycode;
+    let max_kc = conn.setup().max_keycode;
+
+    let mut bindings = bind_x11_shortcuts(&conn, root, min_kc, max_kc, &spec)?;
 
     let relevant_mods = u16::from(ModMask::CONTROL)
         | u16::from(ModMask::M1)
@@ -239,43 +273,52 @@ fn run_x11_hotkeys(
     let mut last_sent: Option<(HotkeyAction, std::time::Instant)> = None;
 
     while !stop.load(Ordering::SeqCst) {
-        if let Some(event) = conn.poll_for_event()? {
-            if let Event::KeyPress(ev) = event {
-                let mut state_clean = u16::from(ev.state) & relevant_mods;
-                // Normalize Right-Alt / AltGr (Mod5) to Mod1 so Ctrl+RightAlt+V/M also works
-                if (state_clean & u16::from(ModMask::M5)) != 0 {
-                    state_clean = (state_clean & !u16::from(ModMask::M5)) | u16::from(ModMask::M1);
-                }
-                for (kc, mask, _, action) in &bindings {
-                    if ev.detail == *kc && state_clean == *mask {
-                        let now = std::time::Instant::now();
-                        let is_repeat = last_sent.is_some_and(|(prev_action, prev_at)| {
-                            prev_action == *action
-                                && now.duration_since(prev_at)
-                                    < std::time::Duration::from_millis(180)
-                        });
-                        if !is_repeat {
-                            last_sent = Some((*action, now));
-                            if tx.send(*action).is_err() {
-                                return Ok(());
+        let mut saw_event = false;
+        while let Some(event) = conn.poll_for_event()? {
+            saw_event = true;
+            match event {
+                Event::KeyPress(ev) => {
+                    let mut state_clean = u16::from(ev.state) & relevant_mods;
+                    // Normalize Right-Alt / AltGr (Mod5) to Mod1 so Ctrl+RightAlt+V/M also works
+                    if (state_clean & u16::from(ModMask::M5)) != 0 {
+                        state_clean =
+                            (state_clean & !u16::from(ModMask::M5)) | u16::from(ModMask::M1);
+                    }
+                    for (kc, mask, _, action) in &bindings {
+                        if ev.detail == *kc && state_clean == *mask {
+                            let now = std::time::Instant::now();
+                            let is_repeat = last_sent.is_some_and(|(prev_action, prev_at)| {
+                                prev_action == *action
+                                    && now.duration_since(prev_at)
+                                        < std::time::Duration::from_millis(180)
+                            });
+                            if !is_repeat {
+                                last_sent = Some((*action, now));
+                                if tx.send(*action).is_err() {
+                                    ungrab_x11_shortcuts(&conn, root, &bindings);
+                                    return Ok(());
+                                }
                             }
                         }
                     }
                 }
+                Event::MappingNotify(_) => {
+                    tracing::info!("X11 keyboard mapping changed; refreshing global hotkeys");
+                    ungrab_x11_shortcuts(&conn, root, &bindings);
+                    if let Ok(rebound) = bind_x11_shortcuts(&conn, root, min_kc, max_kc, &spec) {
+                        bindings = rebound;
+                    }
+                }
+                _ => {}
             }
-        } else {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !saw_event {
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
     }
 
     // Cleanly ungrab on stop/rebind
-    for (kc, mask, has_alt, _) in &bindings {
-        for mod_variant in alt_and_lock_variants(*mask, *has_alt) {
-            let _ = conn.ungrab_key(*kc, root, mod_variant.into());
-        }
-    }
-    let _ = conn.flush();
-
+    ungrab_x11_shortcuts(&conn, root, &bindings);
     Ok(())
 }
 
@@ -320,6 +363,118 @@ fn grab_shortcut_variants(
             tracing::warn!("X11 grab_key conflict for keycode {keycode} mask {mask:#x}: {err}");
         }
     }
+    Ok(())
+}
+
+/// Prepares an already-realized (withdrawn/unmapped) X11 top-level window BEFORE GTK calls
+/// `present()` / `XMapWindow`:
+/// - Sets `_NET_WM_DESKTOP = 0xFFFFFFFF` directly as an X11 property so the window maps sticky
+///   across workspaces on its very first frame without any post-map WM message.
+/// - When `center_window` is true, positions the window at the center of the active monitor
+///   (containing the mouse pointer) and sets `PPosition` in `WM_NORMAL_HINTS` BEFORE mapping,
+///   eliminating post-map jumps and double-blink re-compositing on GNOME/Mutter.
+pub fn prepare_x11_window_before_present(
+    session: SessionType,
+    title: &str,
+    center_window: bool,
+    fallback_size: (i32, i32),
+    monitors: &[(i32, i32, i32, i32)],
+) {
+    if session != SessionType::X11 {
+        return;
+    }
+    let _ = prepare_x11_window_before_present_inner(title, center_window, fallback_size, monitors);
+}
+
+fn prepare_x11_window_before_present_inner(
+    target_title: &str,
+    center_window: bool,
+    fallback_size: (i32, i32),
+    monitors: &[(i32, i32, i32, i32)],
+) -> anyhow::Result<()> {
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let sw = screen.width_in_pixels as i32;
+    let sh = screen.height_in_pixels as i32;
+
+    let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+    let wm_name_atom = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+    let utf8_atom = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+
+    let my_pid = std::process::id();
+    let tree = conn.query_tree(root)?.reply()?;
+
+    let mut target_win = None;
+    for &win in tree.children.iter().rev() {
+        let Ok(pid_reply) = conn
+            .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+            .reply()
+        else {
+            continue;
+        };
+        if pid_reply.value32().and_then(|mut v| v.next()) != Some(my_pid) {
+            continue;
+        }
+        let title = conn
+            .get_property(false, win, wm_name_atom, utf8_atom, 0, 128)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+            })
+            .unwrap_or_default();
+        if title == target_title {
+            target_win = Some(win);
+            break;
+        }
+    }
+
+    let Some(win) = target_win else {
+        return Ok(());
+    };
+
+    if center_window {
+        // Choose the monitor currently containing the mouse pointer (multi-monitor friendly)
+        let (area_x, area_y, area_w, area_h) = conn
+            .query_pointer(root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|ptr| {
+                let px = ptr.root_x as i32;
+                let py = ptr.root_y as i32;
+                monitors
+                    .iter()
+                    .copied()
+                    .find(|&(mx, my, mw, mh)| px >= mx && px < mx + mw && py >= my && py < my + mh)
+            })
+            .or_else(|| monitors.first().copied())
+            .unwrap_or((0, 0, sw, sh));
+
+        let geom = conn.get_geometry(win).ok().and_then(|c| c.reply().ok());
+        let (win_w, win_h) = geom
+            .as_ref()
+            .filter(|g| g.width >= 200 && g.height >= 200)
+            .map(|g| (g.width as i32, g.height as i32))
+            .unwrap_or(fallback_size);
+
+        let cx = area_x + ((area_w - win_w) / 2).max(0);
+        let cy = area_y + ((area_h - win_h) / 2).max(0);
+
+        let already_centered = geom.as_ref().is_some_and(|g| {
+            (g.x as i32 - cx).abs() <= 24 && (g.y as i32 - cy).abs() <= 24
+        });
+        if !already_centered {
+            let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(cx).y(cy));
+            conn.sync()?;
+        }
+    }
+
     Ok(())
 }
 
@@ -973,6 +1128,26 @@ fn key_name_to_keysym(name: &str) -> Option<u32> {
     }
 }
 
+/// Returns `true` if `spec` is a valid global hotkey (has a recognized key and at least one
+/// modifier key, or is a function key `F1`–`F12`).
+pub fn is_valid_global_hotkey(spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = ParsedShortcut::parse(trimmed) else {
+        return false;
+    };
+    if key_name_to_keysym(&parsed.key).is_none() {
+        return false;
+    }
+    let is_fkey = matches!(
+        parsed.key.to_ascii_lowercase().as_str(),
+        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
+    );
+    parsed.ctrl || parsed.alt || parsed.super_key || is_fkey
+}
+
 fn find_keycode(
     mapping: &x11rb::protocol::xproto::GetKeyboardMappingReply,
     min_keycode: u8,
@@ -983,8 +1158,15 @@ fn find_keycode(
     if per_key == 0 {
         return None;
     }
+    // Prefer primary keyboard layout (Group 0, columns 0..2)
     for (idx, chunk) in mapping.keysyms.chunks(per_key).enumerate() {
         if chunk.iter().take(2).any(|&sym| sym == target_sym) {
+            return Some(min_keycode.saturating_add(idx as u8));
+        }
+    }
+    // Fallback: search secondary keyboard groups (e.g. when a non-Latin layout is in Group 0)
+    for (idx, chunk) in mapping.keysyms.chunks(per_key).enumerate() {
+        if chunk.iter().any(|&sym| sym == target_sym) {
             return Some(min_keycode.saturating_add(idx as u8));
         }
     }
@@ -1078,7 +1260,7 @@ pub fn parse_gsettings_accel(accel: &str) -> Option<ParsedShortcut> {
         s = &rest[end + 1..];
     }
 
-    let key = s.trim().to_ascii_uppercase();
+    let key = s.trim().to_ascii_lowercase();
     if key.is_empty() || (!ctrl && !alt && !super_key) {
         return None;
     }
@@ -1169,6 +1351,9 @@ pub fn detect_shortcut_conflict(
         Ok(p) => p,
         Err(_) => return Some("Invalid format (example: Ctrl+Alt+V)".to_string()),
     };
+    if !is_valid_global_hotkey(trimmed) {
+        return Some("Use a modifier + valid key (example: Ctrl+Alt+V)".to_string());
+    }
 
     for &(other_label, other_spec) in own_all {
         if other_label == own_label || other_spec.trim().is_empty() {

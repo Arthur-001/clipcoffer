@@ -10,8 +10,8 @@ pub mod tray;
 
 pub use clipboard::{ClipboardFilterConfig, SelfWriteGuard};
 pub use hotkeys::{
-    detect_shortcut_conflict, list_system_shortcuts, HotkeyAction, HotkeyBindings, HotkeyHandle,
-    ParsedShortcut,
+    detect_shortcut_conflict, is_valid_global_hotkey, list_system_shortcuts,
+    prepare_x11_window_before_present, HotkeyAction, HotkeyBindings, HotkeyHandle, ParsedShortcut,
 };
 pub use session::SessionType;
 pub use tray::TrayAction;
@@ -33,5 +33,16 @@ mod tests {
         assert_eq!(s2.to_xdg_trigger(), "SHIFT+LOGO+m");
 
         assert!(ParsedShortcut::parse("Ctrl+Alt").is_err());
+
+        assert!(is_valid_global_hotkey("Ctrl+Alt+V"));
+        assert!(is_valid_global_hotkey("Ctrl+Shift+p"));
+        assert!(is_valid_global_hotkey("F12"));
+        assert!(!is_valid_global_hotkey(""));
+        assert!(!is_valid_global_hotkey("v"));
+        assert!(!is_valid_global_hotkey("Ctrl+Alt+NotAKey"));
+
+        let gs = hotkeys::parse_gsettings_accel("<Control><Alt>t").unwrap();
+        let ps = ParsedShortcut::parse("Ctrl+Alt+T").unwrap();
+        assert_eq!(gs, ps);
     }
 }

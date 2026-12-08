@@ -20,7 +20,9 @@ use clipcoffer_core::{
 };
 use clipcoffer_platform::autostart::set_autostart;
 use clipcoffer_platform::hotkeys::pin_window_on_top_by_title;
-use clipcoffer_platform::{detect_shortcut_conflict, list_system_shortcuts};
+use clipcoffer_platform::{
+    detect_shortcut_conflict, is_valid_global_hotkey, list_system_shortcuts,
+};
 
 use crate::logging::{delete_all_logs, export_logs_zip};
 use crate::state::AppContext;
@@ -1290,7 +1292,21 @@ pub fn open_settings_dialog(
             next.shortcut_expander_enabled = shortcut_expander_row.is_active();
             next.capture_images = capture_images_row.is_active();
             next.clipboard_auto_hide = clipboard_auto_hide_row.is_active();
-            next.hotkey = hotkey_row.text().to_string();
+            let main_hk_raw = hotkey_row.text().trim().to_string();
+            if is_valid_global_hotkey(&main_hk_raw) {
+                next.hotkey = main_hk_raw;
+            } else if !is_valid_global_hotkey(&next.hotkey) {
+                tracing::warn!(
+                    "Invalid main hotkey '{main_hk_raw}'; restoring default {}",
+                    AppSettings::default().hotkey
+                );
+                next.hotkey = AppSettings::default().hotkey;
+            } else {
+                tracing::warn!(
+                    "Ignoring invalid main hotkey '{main_hk_raw}'; keeping '{}'",
+                    next.hotkey
+                );
+            }
             next.center_window = center_window_row.is_active();
             next.window_width = width_row.value() as i32;
             next.window_height = height_row.value() as i32;
@@ -1312,7 +1328,15 @@ pub fn open_settings_dialog(
             next.shelf_default_copy = drop_mode_row.selected() == 1;
             next.shelf_auto_hide = shelf_auto_hide_row.is_active();
             next.shelf_auto_prune_missing = shelf_auto_prune_row.is_active();
-            next.shelf_hotkey = shelf_hotkey_row.text().to_string();
+            let shelf_hk_raw = shelf_hotkey_row.text().trim().to_string();
+            if shelf_hk_raw.is_empty() || is_valid_global_hotkey(&shelf_hk_raw) {
+                next.shelf_hotkey = shelf_hk_raw;
+            } else {
+                tracing::warn!(
+                    "Ignoring invalid shelf hotkey '{shelf_hk_raw}'; keeping '{}'",
+                    next.shelf_hotkey
+                );
+            }
             next.shelf_theme = AVAILABLE_SHELF_THEMES
                 .get(shelf_theme_row.selected() as usize)
                 .copied()
@@ -1325,14 +1349,38 @@ pub fn open_settings_dialog(
                 "Grid".to_string()
             };
             next.shelf_default_color = shelf_color_row.selected() as usize;
-            next.ocr_hotkey = ocr_hotkey_row.text().to_string();
-            next.color_picker_hotkey = color_hotkey_row.text().to_string();
+            let ocr_hk_raw = ocr_hotkey_row.text().trim().to_string();
+            if ocr_hk_raw.is_empty() || is_valid_global_hotkey(&ocr_hk_raw) {
+                next.ocr_hotkey = ocr_hk_raw;
+            } else {
+                tracing::warn!(
+                    "Ignoring invalid OCR hotkey '{ocr_hk_raw}'; keeping '{}'",
+                    next.ocr_hotkey
+                );
+            }
+            let color_hk_raw = color_hotkey_row.text().trim().to_string();
+            if color_hk_raw.is_empty() || is_valid_global_hotkey(&color_hk_raw) {
+                next.color_picker_hotkey = color_hk_raw;
+            } else {
+                tracing::warn!(
+                    "Ignoring invalid color picker hotkey '{color_hk_raw}'; keeping '{}'",
+                    next.color_picker_hotkey
+                );
+            }
             next.color_picker_format = match color_fmt_row.selected() {
                 1 => "rgb".to_string(),
                 2 => "hsl".to_string(),
                 _ => "hex".to_string(),
             };
-            next.symbols_hotkey = symbols_hotkey_row.text().to_string();
+            let symbols_hk_raw = symbols_hotkey_row.text().trim().to_string();
+            if symbols_hk_raw.is_empty() || is_valid_global_hotkey(&symbols_hk_raw) {
+                next.symbols_hotkey = symbols_hk_raw;
+            } else {
+                tracing::warn!(
+                    "Ignoring invalid symbols hotkey '{symbols_hk_raw}'; keeping '{}'",
+                    next.symbols_hotkey
+                );
+            }
             next.expander_trigger = match expander_trigger_row.selected() {
                 1 => "tab".to_string(),
                 2 => "enter".to_string(),

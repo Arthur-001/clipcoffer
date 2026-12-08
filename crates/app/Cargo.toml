@@ -19,6 +19,11 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 gtk4.workspace = true
 libadwaita.workspace = true
+image.workspace = true
+syntect.workspace = true
+ureq.workspace = true
+url.workspace = true
+crc32fast = "1.5"
 
 [package.metadata.deb]
 maintainer = "ClipCoffer Contributors"
@@ -30,6 +35,7 @@ Drag-and-Drop Shelf built in Rust with GTK4 and libadwaita. Features event-drive
 clipboard history (text, HTML, images), pinned reordering, text replacements,
 GNOME Keyring-backed AES-256-GCM encrypted secrets, and X11/Wayland support."""
 depends = "$auto, libgtk-4-1, libadwaita-1-0, xclip, wl-clipboard"
+recommends = "tesseract-ocr, tesseract-ocr-eng, wtype"
 section = "utils"
 priority = "optional"
 assets = [
@@ -41,3 +47,21 @@ assets = [
     ["../../assets/icons/clipcoffer-64.png", "usr/share/icons/hicolor/64x64/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
     ["../../assets/icons/clipcoffer-32.png", "usr/share/icons/hicolor/32x32/apps/io.github.clipcoffer.ClipCoffer.png", "644"],
 ]
+
+[package.metadata.generate-rpm]
+auto-req = "no"
+assets = [
+    { source = "../../target/release/clipcoffer", dest = "/usr/bin/clipcoffer", mode = "755" },
+    { source = "../../packaging/io.github.clipcoffer.ClipCoffer.desktop", dest = "/usr/share/applications/io.github.clipcoffer.ClipCoffer.desktop", mode = "644" },
+    { source = "../../assets/icons/clipcoffer-512.png", dest = "/usr/share/icons/hicolor/512x512/apps/io.github.clipcoffer.ClipCoffer.png", mode = "644" },
+    { source = "../../assets/icons/clipcoffer-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/io.github.clipcoffer.ClipCoffer.png", mode = "644" },
+    { source = "../../assets/icons/clipcoffer-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/io.github.clipcoffer.ClipCoffer.png", mode = "644" },
+    { source = "../../assets/icons/clipcoffer-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/io.github.clipcoffer.ClipCoffer.png", mode = "644" },
+    { source = "../../assets/icons/clipcoffer-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/io.github.clipcoffer.ClipCoffer.png", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk4 = "*"
+libadwaita = "*"
+wl-clipboard = "*"
+xclip = "*"

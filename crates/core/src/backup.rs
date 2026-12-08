@@ -174,6 +174,7 @@ pub fn import_from_legacy_tauri_dir(db: &Database, legacy_dir: &Path) -> Result<
                 preview,
                 html_content,
                 image_bytes,
+                source_app: None,
             })?;
             report.clipboard_items += 1;
         }

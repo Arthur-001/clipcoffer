@@ -9,6 +9,7 @@ Terminal=false
 Categories=Utility;GTK;
 Keywords=clipboard;history;snippets;shelf;drag;drop;
 StartupNotify=true
+StartupWMClass=io.github.clipcoffer.ClipCoffer
 SingleMainWindow=true
 Actions=toggle-shelf;
 

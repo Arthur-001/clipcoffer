@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>ClipCoffer — Native Linux Clipboard Manager, Secret Vault, OCR &amp; Color Picker</title>
+  <meta name="description" content="Fast, native, low-RAM Linux clipboard manager, encrypted password vault, text expander, live screen OCR, and color picker built in Rust + GTK4 + libadwaita.">
+  <style>
+    :root {
+      --bg-light: #f6f8fb;
+      --bg-dark: #0b0f17;
+      --surface-light: #ffffff;
+      --surface-dark: #131a26;
+      --surface-alt-light: #eef2f8;
+      --surface-alt-dark: #1a2333;
+      --border-light: #d8e0ec;
+      --border-dark: #253248;
+      --text-light: #0f172a;
+      --text-dark: #eef2f9;
+      --muted-light: #475569;
+      --muted-dark: #94a3b8;
+      --accent-light: #0284c7;
+      --accent-dark: #38bdf8;
+      --accent-fg-light: #ffffff;
+      --accent-fg-dark: #07131f;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --surface-alt: var(--surface-alt-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --accent-fg: var(--accent-fg-light);
+
+      color-scheme: light dark;
+      scrollbar-gutter: stable;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --surface-alt: var(--surface-alt-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --accent-fg: var(--accent-fg-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-fg: light-dark(var(--accent-fg-light), var(--accent-fg-dark));
+      }
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    .container {
+      inline-size: min(100% - 2rem, 1100px);
+      margin-inline: auto;
+    }
+
+    header.topbar {
+      border-block-end: 1px solid var(--border);
+      background-color: var(--surface);
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 10;
+    }
+
+    .topbar-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-block: 0.9rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.65rem;
+      font-weight: 700;
+      font-size: 1.15rem;
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .brand-badge {
+      display: inline-grid;
+      place-items: center;
+      inline-size: 2rem;
+      block-size: 2rem;
+      border-radius: 0.5rem;
+      background-color: var(--accent);
+      color: var(--accent-fg);
+      font-weight: 800;
+      font-size: 0.95rem;
+    }
+
+    nav.nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.25rem;
+      align-items: center;
+      font-size: 0.95rem;
+    }
+
+    nav.nav-links a {
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    nav.nav-links a:hover {
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .hero {
+      padding-block: 4rem 3rem;
+      text-align: center;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 0.25rem 0.75rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background-color: var(--surface);
+      color: var(--accent);
+      font-size: 0.85rem;
+      font-weight: 600;
+      margin-block-end: 1.25rem;
+    }
+
+    .hero h1 {
+      margin: 0;
+      font-size: clamp(2rem, 5vw, 3.35rem);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+    }
+
+    .hero p.lead {
+      max-inline-size: 62ch;
+      margin-inline: auto;
+      margin-block: 1.25rem 2rem;
+      font-size: clamp(1rem, 2vw, 1.2rem);
+      color: var(--muted);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 0.85rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.75rem 1.35rem;
+      border-radius: 0.6rem;
+      font-weight: 600;
+      font-size: 0.98rem;
+      border: 1px solid var(--border);
+      background-color: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: transform 0.12s ease, border-color 0.12s ease;
+    }
+
+    .btn:hover {
+      text-decoration: none;
+      transform: translateY(-1px);
+      border-color: var(--accent);
+    }
+
+    .btn-primary {
+      background-color: var(--accent);
+      color: var(--accent-fg);
+      border-color: transparent;
+    }
+
+    .specs-strip {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 1.5rem;
+      margin-block-start: 2.25rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    section {
+      padding-block: 3rem;
+    }
+
+    h2.section-title {
+      margin-block: 0 0.5rem;
+      font-size: clamp(1.5rem, 3vw, 2rem);
+      letter-spacing: -0.01em;
+    }
+
+    p.section-sub {
+      margin-block: 0 2rem;
+      color: var(--muted);
+      max-inline-size: 65ch;
+    }
+
+    .grid-cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      padding: 1.35rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      min-inline-size: 0;
+    }
+
+    .card h3 {
+      margin: 0;
+      font-size: 1.1rem;
+    }
+
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .dl-card {
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      padding: 1.35rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+      min-inline-size: 0;
+    }
+
+    .dl-card h3 {
+      margin: 0;
+      font-size: 1.12rem;
+    }
+
+    .dl-card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .dl-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+
+    .dl-links a {
+      display: inline-block;
+      padding: 0.45rem 0.85rem;
+      border-radius: 0.45rem;
+      background-color: var(--surface-alt);
+      border: 1px solid var(--border);
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+
+    .dl-links a:hover {
+      border-color: var(--accent);
+      text-decoration: none;
+    }
+
+    .code-box {
+      position: relative;
+      background-color: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      padding: 0.75rem 3.5rem 0.75rem 0.85rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .copy-btn {
+      position: absolute;
+      inset-block-start: 0.45rem;
+      inset-inline-end: 0.45rem;
+      padding: 0.25rem 0.55rem;
+      font-size: 0.75rem;
+      border-radius: 0.35rem;
+      border: 1px solid var(--border);
+      background-color: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      border-color: var(--accent);
+    }
+
+    footer {
+      border-block-start: 1px solid var(--border);
+      padding-block: 2rem;
+      margin-block-start: 2rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 1rem;
+      align-items: center;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-badge">CC</span>
+        <span>ClipCoffer</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="#features">Features</a>
+        <a href="#downloads">Downloads (v1.0.0)</a>
+        <a href="https://github.com/Arthur-001/clipcoffer" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Arthur-001/clipcoffer/releases/latest" target="_blank" rel="noopener">Releases</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="container">
+    <section class="hero">
+      <span class="pill">v1.0.0 Official Release &bull; Rust + GTK4 + libadwaita</span>
+      <h1>Your All-in-One Native Linux Clipboard &amp; Secret Suite</h1>
+      <p class="lead">
+        ClipCoffer combines an instant zero-polling clipboard manager, AES-256-GCM encrypted password &amp; secret vault,
+        global text expander, live screen OCR, on-screen color picker, and floating drag-and-drop shelf in a single
+        ~25 MB native Linux process.
+      </p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="#downloads">Download v1.0.0 for Linux</a>
+        <a class="btn" href="https://github.com/Arthur-001/clipcoffer" target="_blank" rel="noopener">View Source on GitHub</a>
+      </div>
+      <div class="specs-strip">
+        <span>&#9889; &lt;5ms Popup</span>
+        <span>&#128274; GNOME Keyring + AES-256-GCM</span>
+        <span>&#128421; X11 &amp; Wayland Ready</span>
+        <span>&#128230; x86_64 &amp; ARM64</span>
+      </div>
+    </section>
+
+    <section id="features">
+      <h2 class="section-title">Everything You Copy, Secured and Supercharged</h2>
+      <p class="section-sub">
+        Built natively for Linux desktops (Ubuntu, Debian, Fedora, Arch, openSUSE) with D-Bus single-instance enforcement so only one instance runs at a time.
+      </p>
+      <div class="grid-cards">
+        <article class="card">
+          <h3>&#128203; Event-Driven Clipboard Manager</h3>
+          <p>Zero-polling capture via XFixes (X11) and wl-paste (Wayland) for text, HTML, links, colors, files, and PNG images. Pin, reorder, fuzzy-search, and transform text.</p>
+        </article>
+        <article class="card">
+          <h3>&#128272; Encrypted Password &amp; Secret Vault</h3>
+          <p>Mark sensitive clips or snippets as Secret. Masked in the UI and encrypted at rest with AES-256-GCM backed by your GNOME Keyring / Secret Service.</p>
+        </article>
+        <article class="card">
+          <h3>&#9000; Text Replacements &amp; Expander</h3>
+          <p>Type short triggers (like <code>shgmail</code>) anywhere to expand full templates with <code>{clipboard}</code>, <code>{date}</code>, and <code>{cursor}</code> placeholders.</p>
+        </article>
+        <article class="card">
+          <h3>&#128269; Live On-Screen OCR</h3>
+          <p>Select any region of your screen to extract text with Tesseract across 18+ languages, including RTL support and one-click language model downloads.</p>
+        </article>
+        <article class="card">
+          <h3>&#127912; Live Screen Color Picker</h3>
+          <p>Fullscreen eyedropper with a magnified pixel loupe. Pick any pixel on screen in HEX, RGB, or HSL and save straight to your clipboard history.</p>
+        </article>
+        <article class="card">
+          <h3>&#128194; Floating Drag-Drop Shelf</h3>
+          <p>Press <code>Ctrl+Alt+M</code> to open a native file dropzone: stage files, batch Copy/Move, create <code>.zip</code> / <code>.tar.gz</code> archives, or resize/convert images.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="downloads">
+      <h2 class="section-title">Download ClipCoffer v1.0.0</h2>
+      <p class="section-sub">
+        Prebuilt packages for major Linux distributions on both <strong>x86_64 (amd64)</strong> and <strong>ARM64 (aarch64)</strong>, built directly on GitHub Actions.
+      </p>
+      <div class="download-grid">
+        <div class="dl-card">
+          <h3>Ubuntu / Debian / Mint / Pop!_OS</h3>
+          <p>Includes application menu launcher, hicolor icons, and single-instance D-Bus integration.</p>
+          <div class="dl-links">
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/clipcoffer_1.0.0-1_amd64.deb">.deb (amd64 / x86_64)</a>
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/clipcoffer_1.0.0-1_arm64.deb">.deb (arm64 / aarch64)</a>
+          </div>
+          <div class="code-box"><code>sudo apt install ./clipcoffer_1.0.0-1_amd64.deb</code><button class="copy-btn" type="button" onclick="copyCmd(this)">Copy</button></div>
+        </div>
+
+        <div class="dl-card">
+          <h3>Fedora / RHEL / openSUSE</h3>
+          <p>Native RPM packages with desktop entry and icon assets for GNOME, KDE, and Wayland/X11.</p>
+          <div class="dl-links">
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/clipcoffer-1.0.0-1.x86_64.rpm">.rpm (x86_64)</a>
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/clipcoffer-1.0.0-1.aarch64.rpm">.rpm (aarch64)</a>
+          </div>
+          <div class="code-box"><code>sudo dnf install ./clipcoffer-1.0.0-1.x86_64.rpm</code><button class="copy-btn" type="button" onclick="copyCmd(this)">Copy</button></div>
+        </div>
+
+        <div class="dl-card">
+          <h3>Universal Linux (Tarball &amp; AppImage)</h3>
+          <p>Portable bundles for Arch Linux, Manjaro, NixOS, and any other Linux distribution.</p>
+          <div class="dl-links">
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/clipcoffer-1.0.0-linux-x86_64.tar.gz">.tar.gz (x86_64)</a>
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/clipcoffer-1.0.0-linux-aarch64.tar.gz">.tar.gz (aarch64)</a>
+            <a href="https://github.com/Arthur-001/clipcoffer/releases/download/v1.0.0/ClipCoffer-1.0.0-x86_64.AppImage">AppImage (x86_64)</a>
+          </div>
+          <div class="code-box"><code>tar -xzf clipcoffer-1.0.0-linux-x86_64.tar.gz</code><button class="copy-btn" type="button" onclick="copyCmd(this)">Copy</button></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>ClipCoffer v1.0.0 &bull; MIT License</span>
+      <span>
+        <a href="https://github.com/Arthur-001/clipcoffer" target="_blank" rel="noopener">Repository</a> &middot;
+        <a href="https://github.com/Arthur-001/clipcoffer/releases" target="_blank" rel="noopener">All Releases</a> &middot;
+        <a href="https://github.com/Arthur-001/clipcoffer/issues" target="_blank" rel="noopener">Issues</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    function copyCmd(btn) {
+      const code = btn.parentElement.querySelector('code').textContent;
+      navigator.clipboard.writeText(code).then(() => {
+        const prev = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = prev; }, 1500);
+      });
+    }
+  </script>
+</body>
+</html>

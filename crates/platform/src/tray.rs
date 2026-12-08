@@ -6,9 +6,14 @@ use clipcoffer_core::{APP_ID, APP_NAME};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    ActivatePrimary,
     ToggleMain,
     ToggleShelf,
+    ToggleSymbols,
+    LiveOcr,
+    PickColor,
     OpenSettings,
+    Restart,
     Quit,
 }
 
@@ -47,7 +52,7 @@ impl Tray for ClipCofferTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tx.send(TrayAction::ToggleMain);
+        let _ = self.tx.send(TrayAction::ActivatePrimary);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -68,6 +73,31 @@ impl Tray for ClipCofferTray {
                 }),
                 ..Default::default()
             }),
+            MenuItem::Standard(StandardItem {
+                label: "Emoji & Math Symbols".into(),
+                icon_name: "face-smile-symbolic".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(TrayAction::ToggleSymbols);
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Separator,
+            MenuItem::Standard(StandardItem {
+                label: "Live Screen OCR (Extract Text)".into(),
+                icon_name: "edit-find-symbolic".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(TrayAction::LiveOcr);
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Standard(StandardItem {
+                label: "Pick Screen Color (HEX / RGB)".into(),
+                icon_name: "color-select-symbolic".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(TrayAction::PickColor);
+                }),
+                ..Default::default()
+            }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "Settings…".into(),
@@ -78,6 +108,14 @@ impl Tray for ClipCofferTray {
                 ..Default::default()
             }),
             MenuItem::Separator,
+            MenuItem::Standard(StandardItem {
+                label: "Restart ClipCoffer".into(),
+                icon_name: "view-refresh-symbolic".into(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(TrayAction::Restart);
+                }),
+                ..Default::default()
+            }),
             MenuItem::Standard(StandardItem {
                 label: "Quit ClipCoffer".into(),
                 icon_name: "application-exit-symbolic".into(),

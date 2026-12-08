@@ -1,12 +1,18 @@
 pub mod autostart;
 pub mod clipboard;
+pub mod expander;
 pub mod hotkeys;
 pub mod paste;
+pub mod screenshot;
 pub mod session;
+pub mod shake;
 pub mod tray;
 
-pub use clipboard::SelfWriteGuard;
-pub use hotkeys::{HotkeyAction, HotkeyHandle, ParsedShortcut};
+pub use clipboard::{ClipboardFilterConfig, SelfWriteGuard};
+pub use hotkeys::{
+    detect_shortcut_conflict, list_system_shortcuts, HotkeyAction, HotkeyBindings, HotkeyHandle,
+    ParsedShortcut,
+};
 pub use session::SessionType;
 pub use tray::TrayAction;
 

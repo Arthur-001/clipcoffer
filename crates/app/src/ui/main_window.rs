@@ -1,41 +1,85 @@
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::{DateTime, Local, Utc};
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CheckButton, DragSource, DropTarget, Entry,
-    EventControllerKey, Image, Label, ListBox, ListBoxRow, Orientation, Picture, ScrolledWindow,
-    SearchEntry, SelectionMode, Stack, ToggleButton,
+    Align, Box as GtkBox, Button, CheckButton, DragSource, DropTarget, Entry, EventControllerKey,
+    FileDialog, FileFilter, Image, Label, ListBox, ListBoxRow, Orientation, Picture,
+    ScrolledWindow, SearchEntry, SelectionMode, Stack, TextView, ToggleButton, WrapMode,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
+use clipcoffer_core::content::{extract_url_domain, fuzzy_filter_items, parse_color_rgb};
 use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
-use clipcoffer_platform::clipboard::{write_clipboard_png, write_clipboard_text};
+use clipcoffer_platform::hotkeys::{
+    center_window_on_x11_if_origin, stick_windows_to_all_workspaces,
+};
 use clipcoffer_platform::paste::simulate_paste;
 
 use crate::state::AppContext;
+use crate::ui::ocr_overlay::open_ocr_result_dialog;
+use crate::ui::preview_dialog::open_preview_dialog;
+use crate::ui::symbols_picker::build_symbols_picker_widget;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryTypeFilter {
+    All,
+    Text,
+    Images,
+    Links,
+    Colors,
+    Files,
+}
 
 pub const ICON_32_PNG: &[u8] = include_bytes!("../../../../assets/icons/clipcoffer-32.png");
 
 #[derive(Clone)]
 pub struct MainWindowController {
     pub window: adw::ApplicationWindow,
+    app: adw::Application,
     search_entry: SearchEntry,
     history_list: ListBox,
     replacements_list: ListBox,
     stack: Stack,
+    symbols_tab: ToggleButton,
+    collection_menu_btn: gtk4::MenuButton,
+    collection_popover: gtk4::Popover,
+    collection_popover_box: GtkBox,
+    move_to_popover: gtk4::Popover,
+    move_to_popover_box: GtkBox,
+    collection_edit_bar: GtkBox,
+    col_entry: Entry,
+    col_save_btn: Button,
+    editing_collection_id: Rc<Cell<Option<i64>>>,
+    multi_bar: GtkBox,
+    stack_hud: GtkBox,
+    stack_hud_lbl: Label,
     toast_overlay: adw::ToastOverlay,
     ctx: AppContext,
     revealed_secrets: Rc<RefCell<HashSet<i64>>>,
     current_items: Rc<RefCell<Vec<ClipboardItem>>>,
     current_replacements: Rc<RefCell<Vec<ReplacementItem>>>,
+    image_cache: Rc<RefCell<HashMap<String, gdk::Texture>>>,
+    history_dirty: Rc<Cell<bool>>,
+    replacements_dirty: Rc<Cell<bool>>,
+    suppress_search_reload: Rc<Cell<bool>>,
+    suppress_auto_hide: Rc<Cell<bool>>,
+    last_configured_size: Rc<Cell<(i32, i32)>>,
+    type_filter: Rc<Cell<HistoryTypeFilter>>,
+    collection_filter: Rc<Cell<Option<i64>>>,
+    collection_ids: Rc<RefCell<Vec<Option<i64>>>>,
+    multi_select_mode: Rc<Cell<bool>>,
+    selected_ids: Rc<RefCell<Vec<String>>>,
+    paste_stack: Rc<RefCell<Vec<ClipboardItem>>>,
 }
 
 impl MainWindowController {
@@ -44,20 +88,25 @@ impl MainWindowController {
         ctx: AppContext,
         on_toggle_shelf: Rc<dyn Fn()>,
         on_open_settings: Rc<dyn Fn()>,
+        on_live_ocr: Rc<dyn Fn()>,
+        on_pick_color: Rc<dyn Fn()>,
     ) -> Self {
         let settings = ctx.settings();
 
+        let initial_w = settings.window_width.max(460);
+        let initial_h = settings.window_height.max(480);
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title(APP_NAME)
-            .default_width(settings.window_width.max(460))
-            .default_height(settings.window_height.max(480))
+            .default_width(initial_w)
+            .default_height(initial_h)
             .hide_on_close(true)
             .build();
         window.add_css_class("clipcoffer-main");
 
         let toast_overlay = adw::ToastOverlay::new();
         let root_box = GtkBox::new(Orientation::Vertical, 0);
+        root_box.add_css_class("cc-main-surface");
 
         // --- Header Bar ---
         let header = GtkBox::new(Orientation::Horizontal, 8);
@@ -70,20 +119,23 @@ impl MainWindowController {
             icon.set_pixel_size(22);
             brand_box.append(&icon);
         }
+        let title_row = GtkBox::new(Orientation::Horizontal, 5);
         let title_lbl = Label::new(Some(APP_NAME));
         title_lbl.add_css_class("cc-title");
-        brand_box.append(&title_lbl);
+        title_row.append(&title_lbl);
 
-        let session_badge = Label::new(Some(ctx.session.as_str()));
-        session_badge.add_css_class("cc-badge");
-        brand_box.append(&session_badge);
+        let version_lbl = Label::new(Some(&format!("(v{})", env!("CARGO_PKG_VERSION"))));
+        version_lbl.add_css_class("cc-version");
+        version_lbl.set_valign(Align::Center);
+        title_row.append(&version_lbl);
+        brand_box.append(&title_row);
         header.append(&brand_box);
 
         let spacer = GtkBox::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         header.append(&spacer);
 
-        // View Switcher (History | Replacements)
+        // View Switcher (History | Replacements | Symbols)
         let history_tab = ToggleButton::with_label("History");
         history_tab.set_active(true);
         history_tab.add_css_class("flat");
@@ -92,20 +144,32 @@ impl MainWindowController {
         repl_tab.set_group(Some(&history_tab));
         repl_tab.add_css_class("flat");
 
+        let symbols_tab = ToggleButton::with_label("Symbols");
+        symbols_tab.set_group(Some(&history_tab));
+        symbols_tab.add_css_class("flat");
+        symbols_tab.set_tooltip_text(Some("Emoji & Math Symbols (stays open while picking)"));
+
         header.append(&history_tab);
         header.append(&repl_tab);
+        header.append(&symbols_tab);
+
+        // Live Screen OCR button ("OCR" text label, no icon)
+        let ocr_btn = Button::with_label("OCR");
+        ocr_btn.set_tooltip_text(Some("Live Screen OCR (Extract Text)"));
+        ocr_btn.add_css_class("flat");
+        header.append(&ocr_btn);
+
+        // On-Screen Color Picker button
+        let color_btn = Button::from_icon_name("color-select-symbolic");
+        color_btn.set_tooltip_text(Some("On-Screen Color Picker (HEX / RGB)"));
+        color_btn.add_css_class("flat");
+        header.append(&color_btn);
 
         // Shelf button
         let shelf_btn = Button::from_icon_name("folder-drag-accept-symbolic");
         shelf_btn.set_tooltip_text(Some("Toggle Drag-Drop Shelf"));
         shelf_btn.add_css_class("flat");
         header.append(&shelf_btn);
-
-        // Clear unpinned button
-        let clear_btn = Button::from_icon_name("user-trash-symbolic");
-        clear_btn.set_tooltip_text(Some("Clear unpinned history"));
-        clear_btn.add_css_class("flat");
-        header.append(&clear_btn);
 
         // Settings button
         let settings_btn = Button::from_icon_name("emblem-system-symbolic");
@@ -131,13 +195,122 @@ impl MainWindowController {
         let search_entry = SearchEntry::new();
         search_entry.set_hexpand(true);
         search_entry.set_placeholder_text(Some(
-            "Search clipboard history & shortcuts… (Enter to paste, Esc to hide)",
+            "Fuzzy search history, OCR text & shortcuts (Alt+1..9 quick paste)",
         ));
         search_entry.add_css_class("cc-search");
         search_wrap.append(&search_entry);
         root_box.append(&search_wrap);
 
-        // --- Stack: History & Replacements ---
+        // --- Type Filter Pills + Collection Dropdown ---
+        let filter_row = GtkBox::new(Orientation::Horizontal, 4);
+        filter_row.set_margin_start(12);
+        filter_row.set_margin_end(12);
+        filter_row.set_margin_bottom(6);
+
+        let filter_pills_box = GtkBox::new(Orientation::Horizontal, 3);
+        let filter_defs: &[(&str, HistoryTypeFilter)] = &[
+            ("All", HistoryTypeFilter::All),
+            ("Text", HistoryTypeFilter::Text),
+            ("Images", HistoryTypeFilter::Images),
+            ("Links", HistoryTypeFilter::Links),
+            ("Colors", HistoryTypeFilter::Colors),
+            ("Files", HistoryTypeFilter::Files),
+        ];
+        let mut filter_buttons: Vec<(ToggleButton, HistoryTypeFilter)> = Vec::new();
+        for (idx, &(label, kind)) in filter_defs.iter().enumerate() {
+            let tb = ToggleButton::with_label(label);
+            tb.add_css_class("flat");
+            tb.add_css_class("cc-chip");
+            if idx == 0 {
+                tb.set_active(true);
+            } else if let Some((first, _)) = filter_buttons.first() {
+                tb.set_group(Some(first));
+            }
+            filter_pills_box.append(&tb);
+            filter_buttons.push((tb, kind));
+        }
+
+        let filter_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .hexpand(true)
+            .child(&filter_pills_box)
+            .build();
+        filter_row.append(&filter_scroll);
+
+        let collection_popover_box = GtkBox::new(Orientation::Vertical, 4);
+        collection_popover_box.set_margin_top(6);
+        collection_popover_box.set_margin_bottom(6);
+        collection_popover_box.set_margin_start(6);
+        collection_popover_box.set_margin_end(6);
+        let collection_popover = gtk4::Popover::builder()
+            .child(&collection_popover_box)
+            .build();
+        let collection_menu_btn = gtk4::MenuButton::builder()
+            .label("All Collections")
+            .popover(&collection_popover)
+            .build();
+        collection_menu_btn.add_css_class("flat");
+        collection_menu_btn.add_css_class("cc-chip");
+        collection_menu_btn.set_tooltip_text(Some("Collections (Filter, Create, Rename, Delete)"));
+        filter_row.append(&collection_menu_btn);
+
+        // Multi-Select toggle button (under search bar, History tab only)
+        let select_btn = ToggleButton::with_label("Select");
+        select_btn.set_tooltip_text(Some("Multi-Select (Merge / Move / Paste Stack)"));
+        select_btn.add_css_class("flat");
+        select_btn.add_css_class("cc-chip");
+        filter_row.append(&select_btn);
+
+        // Clear unpinned history button (History tab only, right of Select)
+        let clear_btn = Button::from_icon_name("user-trash-symbolic");
+        clear_btn.set_tooltip_text(Some("Clear unpinned history"));
+        clear_btn.add_css_class("flat");
+        filter_row.append(&clear_btn);
+
+        root_box.append(&filter_row);
+
+        // --- Inline Collection Create / Rename Bar (stays inside main window, never steals focus) ---
+        let collection_edit_bar = GtkBox::new(Orientation::Horizontal, 6);
+        collection_edit_bar.set_margin_start(12);
+        collection_edit_bar.set_margin_end(12);
+        collection_edit_bar.set_margin_bottom(6);
+        collection_edit_bar.set_visible(false);
+
+        let col_entry = Entry::builder()
+            .placeholder_text("Collection name (e.g. Work, Code, Links)…")
+            .hexpand(true)
+            .build();
+        let col_save_btn = Button::with_label("Create");
+        col_save_btn.add_css_class("suggested-action");
+        let col_cancel_btn = Button::with_label("Cancel");
+        col_cancel_btn.add_css_class("flat");
+        collection_edit_bar.append(&col_entry);
+        collection_edit_bar.append(&col_save_btn);
+        collection_edit_bar.append(&col_cancel_btn);
+        root_box.append(&collection_edit_bar);
+
+        // --- Sequential Paste Stack HUD Banner ---
+        let stack_hud = GtkBox::new(Orientation::Horizontal, 8);
+        stack_hud.set_margin_start(12);
+        stack_hud.set_margin_end(12);
+        stack_hud.set_margin_bottom(4);
+        stack_hud.add_css_class("cc-card");
+        stack_hud.set_visible(false);
+
+        let stack_hud_lbl = Label::new(None);
+        stack_hud_lbl.set_hexpand(true);
+        stack_hud_lbl.set_halign(Align::Start);
+        let stack_next_btn = Button::with_label("Paste Next");
+        stack_next_btn.add_css_class("suggested-action");
+        let stack_stop_btn = Button::with_label("Stop");
+        stack_stop_btn.add_css_class("flat");
+        stack_hud.append(&stack_hud_lbl);
+        stack_hud.append(&stack_next_btn);
+        stack_hud.append(&stack_stop_btn);
+        root_box.append(&stack_hud);
+
+        // --- Stack: History, Replacements & Symbols ---
         let stack = Stack::new();
         stack.set_vexpand(true);
 
@@ -153,35 +326,53 @@ impl MainWindowController {
             .build();
         stack.add_named(&history_scroll, Some("history"));
 
-        // 2) Replacements Panel (Add form + List)
+        // 2) Replacements Panel (Multi-line Add form + List)
         let repl_container = GtkBox::new(Orientation::Vertical, 6);
 
-        let add_bar = GtkBox::new(Orientation::Horizontal, 6);
-        add_bar.set_margin_start(12);
-        add_bar.set_margin_end(12);
-        add_bar.set_margin_top(4);
-        add_bar.set_margin_bottom(4);
+        let add_form = GtkBox::new(Orientation::Vertical, 6);
+        add_form.set_margin_start(12);
+        add_form.set_margin_end(12);
+        add_form.set_margin_top(4);
+        add_form.set_margin_bottom(4);
 
+        let add_top_bar = GtkBox::new(Orientation::Horizontal, 6);
         let shortcut_entry = Entry::builder()
-            .placeholder_text("Shortcut (e.g. shgmail)")
-            .width_chars(14)
-            .build();
-        let value_entry = Entry::builder()
-            .placeholder_text("Expanded text or secret…")
+            .placeholder_text("Shortcut")
             .hexpand(true)
             .build();
         let secret_check = CheckButton::with_label("Secret");
         let add_repl_btn = Button::with_label("Add");
         add_repl_btn.add_css_class("suggested-action");
 
-        add_bar.append(&shortcut_entry);
-        add_bar.append(&value_entry);
-        add_bar.append(&secret_check);
-        add_bar.append(&add_repl_btn);
-        repl_container.append(&add_bar);
+        add_top_bar.append(&shortcut_entry);
+        add_top_bar.append(&secret_check);
+        add_top_bar.append(&add_repl_btn);
+        add_form.append(&add_top_bar);
+
+        let value_view = TextView::builder()
+            .wrap_mode(WrapMode::WordChar)
+            .accepts_tab(false)
+            .left_margin(6)
+            .right_margin(6)
+            .top_margin(4)
+            .bottom_margin(4)
+            .build();
+        value_view.add_css_class("cc-textarea");
+        value_view.set_tooltip_text(Some("Enter or paste multi-line replacement text or secret…"));
+
+        let value_scroll = ScrolledWindow::builder()
+            .min_content_height(96)
+            .max_content_height(160)
+            .hexpand(true)
+            .child(&value_view)
+            .build();
+        value_scroll.add_css_class("cc-textarea-wrap");
+        add_form.append(&value_scroll);
+        repl_container.append(&add_form);
 
         let replacements_list = ListBox::new();
         replacements_list.set_selection_mode(SelectionMode::Single);
+        replacements_list.set_activate_on_single_click(true);
         let repl_scroll = ScrolledWindow::builder()
             .vexpand(true)
             .hexpand(true)
@@ -203,6 +394,58 @@ impl MainWindowController {
         ));
         hint.add_css_class("cc-meta");
         footer.append(&hint);
+        // --- Multi-Select Bottom Action Bar ---
+        let multi_bar = GtkBox::new(Orientation::Horizontal, 6);
+        multi_bar.set_margin_start(12);
+        multi_bar.set_margin_end(12);
+        multi_bar.set_margin_top(4);
+        multi_bar.set_margin_bottom(4);
+        multi_bar.set_visible(false);
+
+        let merge_nl_btn = Button::with_label("Merge (Newline)");
+        merge_nl_btn.add_css_class("suggested-action");
+        let merge_comma_btn = Button::with_label("Merge (, )");
+        merge_comma_btn.add_css_class("flat");
+        let start_stack_btn = Button::with_label("Paste Stack");
+        start_stack_btn.add_css_class("flat");
+
+        let move_to_popover_box = GtkBox::new(Orientation::Vertical, 4);
+        move_to_popover_box.set_margin_top(6);
+        move_to_popover_box.set_margin_bottom(6);
+        move_to_popover_box.set_margin_start(6);
+        move_to_popover_box.set_margin_end(6);
+        let move_to_popover = gtk4::Popover::builder()
+            .child(&move_to_popover_box)
+            .build();
+        let move_to_btn = gtk4::MenuButton::builder()
+            .label("Move to…")
+            .popover(&move_to_popover)
+            .build();
+        move_to_btn.add_css_class("flat");
+
+        let del_selected_btn = Button::with_label("Delete");
+        del_selected_btn.add_css_class("destructive-action");
+
+        let multi_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        multi_spacer.set_hexpand(true);
+
+        let multi_close_btn = Button::from_icon_name("window-close-symbolic");
+        multi_close_btn.add_css_class("flat");
+        multi_close_btn.set_tooltip_text(Some("Close Multi-Select"));
+        {
+            let sb = select_btn.clone();
+            multi_close_btn.connect_clicked(move |_| sb.set_active(false));
+        }
+
+        multi_bar.append(&merge_nl_btn);
+        multi_bar.append(&merge_comma_btn);
+        multi_bar.append(&start_stack_btn);
+        multi_bar.append(&move_to_btn);
+        multi_bar.append(&del_selected_btn);
+        multi_bar.append(&multi_spacer);
+        multi_bar.append(&multi_close_btn);
+        root_box.append(&multi_bar);
+
         root_box.append(&footer);
 
         toast_overlay.set_child(Some(&root_box));
@@ -210,34 +453,191 @@ impl MainWindowController {
 
         let controller = Self {
             window: window.clone(),
+            app: app.clone(),
             search_entry: search_entry.clone(),
             history_list: history_list.clone(),
             replacements_list: replacements_list.clone(),
             stack: stack.clone(),
+            symbols_tab: symbols_tab.clone(),
+            collection_menu_btn: collection_menu_btn.clone(),
+            collection_popover: collection_popover.clone(),
+            collection_popover_box: collection_popover_box.clone(),
+            move_to_popover: move_to_popover.clone(),
+            move_to_popover_box: move_to_popover_box.clone(),
+            collection_edit_bar: collection_edit_bar.clone(),
+            col_entry: col_entry.clone(),
+            col_save_btn: col_save_btn.clone(),
+            editing_collection_id: Rc::new(Cell::new(None)),
+            multi_bar: multi_bar.clone(),
+            stack_hud: stack_hud.clone(),
+            stack_hud_lbl: stack_hud_lbl.clone(),
             toast_overlay,
-            ctx,
+            ctx: ctx.clone(),
             revealed_secrets: Rc::new(RefCell::new(HashSet::new())),
             current_items: Rc::new(RefCell::new(Vec::new())),
             current_replacements: Rc::new(RefCell::new(Vec::new())),
+            image_cache: Rc::new(RefCell::new(HashMap::new())),
+            history_dirty: Rc::new(Cell::new(true)),
+            replacements_dirty: Rc::new(Cell::new(true)),
+            suppress_search_reload: Rc::new(Cell::new(false)),
+            suppress_auto_hide: Rc::new(Cell::new(false)),
+            last_configured_size: Rc::new(Cell::new((initial_w, initial_h))),
+            type_filter: Rc::new(Cell::new(HistoryTypeFilter::All)),
+            collection_filter: Rc::new(Cell::new(None)),
+            collection_ids: Rc::new(RefCell::new(vec![None])),
+            multi_select_mode: Rc::new(Cell::new(false)),
+            selected_ids: Rc::new(RefCell::new(Vec::new())),
+            paste_stack: Rc::new(RefCell::new(Vec::new())),
         };
+
+        // 3) Persistent (Non-Closing) Emoji & Math Symbols Panel
+        {
+            let c_reload = controller.clone();
+            let symbols_widget = build_symbols_picker_widget(
+                ctx.clone(),
+                Rc::new(move || c_reload.reload_history()),
+            );
+            stack.add_named(&symbols_widget, Some("symbols"));
+        }
 
         // --- Wire Signals ---
         {
             let c = controller.clone();
+            let sw = search_wrap.clone();
+            let fr = filter_row.clone();
             history_tab.connect_toggled(move |btn| {
                 if btn.is_active() {
                     c.stack.set_visible_child_name("history");
-                    c.reload_history();
+                    sw.set_visible(true);
+                    fr.set_visible(true);
+                    c.multi_bar.set_visible(c.multi_select_mode.get());
+                    if c.history_dirty.get() {
+                        c.reload_history();
+                    }
                 }
             });
         }
         {
             let c = controller.clone();
+            let sw = search_wrap.clone();
+            let fr = filter_row.clone();
             repl_tab.connect_toggled(move |btn| {
                 if btn.is_active() {
                     c.stack.set_visible_child_name("replacements");
-                    c.reload_replacements();
+                    sw.set_visible(true);
+                    fr.set_visible(false);
+                    c.multi_bar.set_visible(false);
+                    if c.replacements_dirty.get() {
+                        c.reload_replacements();
+                    }
                 }
+            });
+        }
+        {
+            let c = controller.clone();
+            let sw = search_wrap.clone();
+            let fr = filter_row.clone();
+            symbols_tab.connect_toggled(move |btn| {
+                if btn.is_active() {
+                    c.stack.set_visible_child_name("symbols");
+                    sw.set_visible(false);
+                    fr.set_visible(false);
+                    c.multi_bar.set_visible(false);
+                }
+            });
+        }
+
+        ocr_btn.connect_clicked(move |_| on_live_ocr());
+        color_btn.connect_clicked(move |_| on_pick_color());
+
+        {
+            let c = controller.clone();
+            select_btn.connect_toggled(move |btn| {
+                let on = btn.is_active();
+                c.multi_select_mode.set(on);
+                c.multi_bar.set_visible(on);
+                if !on {
+                    c.selected_ids.borrow_mut().clear();
+                }
+                c.reload_history();
+            });
+        }
+
+        for (tb, kind) in filter_buttons {
+            let c = controller.clone();
+            tb.connect_toggled(move |btn| {
+                if btn.is_active() {
+                    c.type_filter.set(kind);
+                    c.reload_history();
+                }
+            });
+        }
+
+        {
+            let c = controller.clone();
+            col_save_btn.connect_clicked(move |_| c.submit_inline_collection_editor());
+        }
+        {
+            let c = controller.clone();
+            col_entry.connect_activate(move |_| c.submit_inline_collection_editor());
+        }
+        {
+            let c = controller.clone();
+            col_cancel_btn.connect_clicked(move |_| c.close_inline_collection_editor());
+        }
+        // Clicking outside the inline collection bar (e.g. search entry or list) exits collection editing
+        {
+            let c = controller.clone();
+            let focus_ctrl = gtk4::EventControllerFocus::new();
+            focus_ctrl.connect_leave(move |_| {
+                let c2 = c.clone();
+                glib::idle_add_local_once(move || {
+                    if c2.collection_edit_bar.is_visible()
+                        && !c2.col_entry.has_focus()
+                        && !c2.col_save_btn.has_focus()
+                    {
+                        c2.collection_edit_bar.set_visible(false);
+                    }
+                });
+            });
+            collection_edit_bar.add_controller(focus_ctrl);
+        }
+
+        {
+            let c = controller.clone();
+            merge_nl_btn.connect_clicked(move |_| c.merge_selected_and_paste("\n"));
+        }
+        {
+            let c = controller.clone();
+            merge_comma_btn.connect_clicked(move |_| c.merge_selected_and_paste(", "));
+        }
+        {
+            let c = controller.clone();
+            start_stack_btn.connect_clicked(move |_| c.start_paste_stack());
+        }
+        {
+            let c = controller.clone();
+            del_selected_btn.connect_clicked(move |_| {
+                let ids: Vec<String> = std::mem::take(&mut *c.selected_ids.borrow_mut());
+                if let Ok(db) = c.ctx.db.lock() {
+                    for id in &ids {
+                        let _ = db.delete_item(id);
+                    }
+                }
+                c.reload_history();
+                c.show_toast(&format!("Deleted {} item(s)", ids.len()));
+            });
+        }
+
+        {
+            let c = controller.clone();
+            stack_next_btn.connect_clicked(move |_| c.paste_next_from_stack());
+        }
+        {
+            let c = controller.clone();
+            stack_stop_btn.connect_clicked(move |_| {
+                c.paste_stack.borrow_mut().clear();
+                c.stack_hud.set_visible(false);
             });
         }
 
@@ -264,9 +664,14 @@ impl MainWindowController {
         {
             let c = controller.clone();
             search_entry.connect_search_changed(move |_| {
+                if c.suppress_search_reload.replace(false) {
+                    return;
+                }
                 if c.stack.visible_child_name().as_deref() == Some("replacements") {
+                    c.history_dirty.set(true);
                     c.reload_replacements();
                 } else {
+                    c.replacements_dirty.set(true);
                     c.reload_history();
                 }
             });
@@ -294,18 +699,55 @@ impl MainWindowController {
             });
         }
 
+        // Clicking a replacement row copies & pastes it
+        {
+            let c = controller.clone();
+            replacements_list.connect_row_activated(move |_, row| {
+                let idx = row.index();
+                if idx >= 0 {
+                    let query = c.search_entry.text().to_string().trim().to_ascii_lowercase();
+                    let items = c
+                        .ctx
+                        .db
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.get_replacements().ok())
+                        .unwrap_or_default();
+                    let filtered: Vec<_> = items
+                        .into_iter()
+                        .filter(|item| {
+                            query.is_empty()
+                                || item.shortcut.to_ascii_lowercase().contains(&query)
+                                || (!item.is_secret
+                                    && item.content.to_ascii_lowercase().contains(&query))
+                        })
+                        .collect();
+                    if let Some(item) = filtered.get(idx as usize) {
+                        c.paste_text_and_hide(&item.content);
+                    }
+                }
+            });
+        }
+
         // Add replacement button
         {
             let c = controller.clone();
             let sc = shortcut_entry.clone();
-            let val = value_entry.clone();
+            let val = value_view.clone();
             let sec = secret_check.clone();
             add_repl_btn.connect_clicked(move |_| {
-                let shortcut = sc.text().to_string();
-                let content = val.text().to_string();
+                let shortcut = sc.text().trim().to_string();
+                let buf = val.buffer();
+                let content = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
                 let is_secret = sec.is_active();
-                if shortcut.trim().is_empty() || content.is_empty() {
+                if shortcut.is_empty() || content.is_empty() {
                     c.show_toast("Shortcut and text are required");
+                    return;
+                }
+                if shortcut.chars().any(char::is_whitespace) {
+                    c.show_toast("Shortcut must be a single word with no spaces");
                     return;
                 }
                 let res = c.ctx.db.lock().ok().map(|db| {
@@ -318,7 +760,7 @@ impl MainWindowController {
                 match res {
                     Some(Ok(())) => {
                         sc.set_text("");
-                        val.set_text("");
+                        buf.set_text("");
                         sec.set_active(false);
                         c.reload_replacements();
                         c.show_toast("Saved replacement");
@@ -329,20 +771,49 @@ impl MainWindowController {
             });
         }
 
-        // Keyboard controller: Escape hides window, Down focuses list
+        // Keyboard controller (Escape hides, Down enters list, Alt+1..9 or bare 1..9 quick-pastes)
         let key_ctrl = EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
         {
             let c = controller.clone();
-            key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            key_ctrl.connect_key_pressed(move |_, key, _, mods| {
                 if key == gdk::Key::Escape {
+                    if c.collection_edit_bar.is_visible() {
+                        c.close_inline_collection_editor();
+                        return glib::Propagation::Stop;
+                    }
                     c.window.set_visible(false);
                     return glib::Propagation::Stop;
                 }
-                if key == gdk::Key::Down && c.search_entry.has_focus() {
-                    if let Some(row) = c.history_list.row_at_index(0) {
-                        c.history_list.select_row(Some(&row));
-                        row.grab_focus();
-                        return glib::Propagation::Stop;
+                if c.stack.visible_child_name().as_deref() == Some("history") {
+                    if key == gdk::Key::Down && c.search_entry.has_focus() {
+                        if let Some(row) = c.history_list.row_at_index(0) {
+                            c.history_list.select_row(Some(&row));
+                            row.grab_focus();
+                            return glib::Propagation::Stop;
+                        }
+                    }
+                    let alt_held = mods.contains(gdk::ModifierType::ALT_MASK);
+                    if alt_held || !c.search_entry.has_focus() {
+                        let digit = match key {
+                            gdk::Key::_1 => Some(0usize),
+                            gdk::Key::_2 => Some(1),
+                            gdk::Key::_3 => Some(2),
+                            gdk::Key::_4 => Some(3),
+                            gdk::Key::_5 => Some(4),
+                            gdk::Key::_6 => Some(5),
+                            gdk::Key::_7 => Some(6),
+                            gdk::Key::_8 => Some(7),
+                            gdk::Key::_9 => Some(8),
+                            _ => None,
+                        };
+                        if let Some(idx) = digit {
+                            let maybe_item = c.current_items.borrow().get(idx).cloned();
+                            if let Some(item) = maybe_item {
+                                c.select_and_paste_clipboard_item(&item);
+                                return glib::Propagation::Stop;
+                            }
+                        }
                     }
                 }
                 glib::Propagation::Proceed
@@ -350,27 +821,248 @@ impl MainWindowController {
         }
         window.add_controller(key_ctrl);
 
+        // Auto-hide when the clipboard window loses focus (NEVER auto-hide while Symbols tab is open).
+        {
+            let c = controller.clone();
+            let win_c = window.clone();
+            window.connect_is_active_notify(move |win| {
+                let on_symbols = c.stack.visible_child_name().as_deref() == Some("symbols");
+                if !win.is_active()
+                    && win.is_visible()
+                    && !on_symbols
+                    && !c.suppress_auto_hide.get()
+                    && c.ctx.settings().clipboard_auto_hide
+                {
+                    let c2 = c.clone();
+                    let w2 = win_c.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                        let on_sym2 = c2.stack.visible_child_name().as_deref() == Some("symbols");
+                        if !w2.is_active()
+                            && w2.is_visible()
+                            && !on_sym2
+                            && !c2.suppress_auto_hide.get()
+                            && c2.ctx.settings().clipboard_auto_hide
+                        {
+                            w2.set_visible(false);
+                        }
+                    });
+                }
+            });
+        }
+
+        controller.reload_collections();
         controller.reload_history();
         controller.reload_replacements();
         controller
     }
 
+    pub fn open_symbols_tab(&self) {
+        self.symbols_tab.set_active(true);
+        self.window.present();
+        stick_windows_to_all_workspaces(self.ctx.session);
+    }
+
+    pub fn reload_collections(&self) {
+        let cols = self
+            .ctx
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.get_collections().ok())
+            .unwrap_or_default();
+
+        while let Some(child) = self.collection_popover_box.first_child() {
+            self.collection_popover_box.remove(&child);
+        }
+        while let Some(child) = self.move_to_popover_box.first_child() {
+            self.move_to_popover_box.remove(&child);
+        }
+
+        let current_col = self.collection_filter.get();
+        let mut active_label = "All Collections".to_string();
+        let mut ids = vec![None];
+
+        // "All Collections" button
+        {
+            let all_btn = Button::with_label("All Collections");
+            all_btn.add_css_class("flat");
+            all_btn.set_halign(Align::Fill);
+            let c = self.clone();
+            all_btn.connect_clicked(move |_| {
+                c.select_collection(None, "All Collections");
+                c.collection_popover.popdown();
+            });
+            self.collection_popover_box.append(&all_btn);
+        }
+
+        // "Unassign (No Collection)" in Move To popover
+        {
+            let none_btn = Button::with_label("No Collection (Unassign)");
+            none_btn.add_css_class("flat");
+            let c = self.clone();
+            none_btn.connect_clicked(move |_| {
+                c.move_selected_to_collection(None, "No Collection");
+                c.move_to_popover.popdown();
+            });
+            self.move_to_popover_box.append(&none_btn);
+        }
+
+        let mut still_exists = current_col.is_none();
+        for col in cols {
+            ids.push(Some(col.id));
+            if current_col == Some(col.id) {
+                active_label = col.name.clone();
+                still_exists = true;
+            }
+
+            // Row in collection popover: [Name] [Edit] [Delete]
+            let row = GtkBox::new(Orientation::Horizontal, 4);
+            let pick_btn = Button::with_label(&col.name);
+            pick_btn.add_css_class("flat");
+            pick_btn.set_hexpand(true);
+            {
+                let c = self.clone();
+                let cid = col.id;
+                let cname = col.name.clone();
+                pick_btn.connect_clicked(move |_| {
+                    c.select_collection(Some(cid), &cname);
+                    c.collection_popover.popdown();
+                });
+            }
+
+            let edit_btn = Button::from_icon_name("document-edit-symbolic");
+            edit_btn.add_css_class("flat");
+            edit_btn.set_tooltip_text(Some("Rename Collection"));
+            {
+                let c = self.clone();
+                let cid = col.id;
+                edit_btn.connect_clicked(move |_| {
+                    c.collection_popover.popdown();
+                    c.open_inline_collection_editor(Some(cid));
+                });
+            }
+
+            let del_btn = Button::from_icon_name("user-trash-symbolic");
+            del_btn.add_css_class("flat");
+            del_btn.set_tooltip_text(Some("Delete Collection"));
+            {
+                let c = self.clone();
+                let cid = col.id;
+                del_btn.connect_clicked(move |_| {
+                    c.collection_popover.popdown();
+                    c.delete_collection_by_id(cid);
+                });
+            }
+
+            row.append(&pick_btn);
+            row.append(&edit_btn);
+            row.append(&del_btn);
+            self.collection_popover_box.append(&row);
+
+            // Row in Move To popover
+            let mv_btn = Button::with_label(&col.name);
+            mv_btn.add_css_class("flat");
+            {
+                let c = self.clone();
+                let cid = col.id;
+                let cname = col.name.clone();
+                mv_btn.connect_clicked(move |_| {
+                    c.move_selected_to_collection(Some(cid), &cname);
+                    c.move_to_popover.popdown();
+                });
+            }
+            self.move_to_popover_box.append(&mv_btn);
+        }
+
+        // "+ New Collection" button at bottom of collection popover
+        {
+            let new_btn = Button::with_label("+ New Collection");
+            new_btn.add_css_class("suggested-action");
+            new_btn.set_margin_top(4);
+            let c = self.clone();
+            new_btn.connect_clicked(move |_| {
+                c.collection_popover.popdown();
+                c.open_inline_collection_editor(None);
+            });
+            self.collection_popover_box.append(&new_btn);
+        }
+
+        *self.collection_ids.borrow_mut() = ids;
+        if !still_exists {
+            self.collection_filter.set(None);
+            self.ctx.set_active_collection(None);
+            self.collection_menu_btn.set_label("All Collections");
+        } else {
+            self.collection_menu_btn.set_label(&active_label);
+        }
+    }
+
+    fn select_collection(&self, col_id: Option<i64>, label: &str) {
+        self.collection_filter.set(col_id);
+        self.ctx.set_active_collection(col_id);
+        self.collection_menu_btn.set_label(label);
+        self.reload_history();
+    }
+
+    fn move_selected_to_collection(&self, col_id: Option<i64>, label: &str) {
+        let sel_ids = self.selected_ids.borrow().clone();
+        if sel_ids.is_empty() {
+            self.show_toast("Select items first");
+            return;
+        }
+        let count = sel_ids.len();
+        if let Ok(db) = self.ctx.db.lock() {
+            for id in &sel_ids {
+                let _ = db.set_item_collection(id, col_id);
+            }
+        }
+        self.selected_ids.borrow_mut().clear();
+        self.reload_history();
+        self.show_toast(&format!("Moved {count} item(s) to {label}"));
+    }
+
+    pub fn set_suppress_auto_hide(&self, suppress: bool) {
+        self.suppress_auto_hide.set(suppress);
+    }
+
     pub fn toggle_visibility(&self) {
-        if self.window.is_visible() {
+        if self.window.is_visible() && self.window.is_active() {
             self.window.set_visible(false);
         } else {
             self.show_and_focus();
         }
     }
 
+    pub fn mark_history_dirty(&self) {
+        self.history_dirty.set(true);
+    }
+
     pub fn show_and_focus(&self) {
         let settings = self.ctx.settings();
-        self.window
-            .set_default_size(settings.window_width.max(460), settings.window_height.max(480));
-        self.reload_history();
-        self.reload_replacements();
+        let target_size = (settings.window_width.max(460), settings.window_height.max(480));
+        if self.last_configured_size.get() != target_size {
+            self.window.set_default_size(target_size.0, target_size.1);
+            self.last_configured_size.set(target_size);
+        }
+
+        if !self.search_entry.text().is_empty() {
+            self.suppress_search_reload.set(true);
+            self.search_entry.set_text("");
+            self.history_dirty.set(true);
+            self.replacements_dirty.set(true);
+        }
+
+        if self.stack.visible_child_name().as_deref() == Some("replacements") {
+            if self.replacements_dirty.get() {
+                self.reload_replacements();
+            }
+        } else if self.history_dirty.get() {
+            self.reload_history();
+        }
+
         self.window.present();
-        self.search_entry.set_text("");
+        center_window_on_x11_if_origin(self.ctx.session, APP_NAME);
+        stick_windows_to_all_workspaces(self.ctx.session);
         self.search_entry.grab_focus();
     }
 
@@ -380,19 +1072,43 @@ impl MainWindowController {
     }
 
     pub fn reload_history(&self) {
+        self.history_dirty.set(false);
         while let Some(child) = self.history_list.first_child() {
             self.history_list.remove(&child);
         }
 
         let query = self.search_entry.text().to_string();
-        let items = self
+        let all_items = self
             .ctx
             .db
             .lock()
             .ok()
-            .and_then(|db| db.search_items(&query).ok())
+            .and_then(|db| db.get_all_items().ok())
             .unwrap_or_default();
 
+        let type_f = self.type_filter.get();
+        let col_f = self.collection_filter.get();
+
+        let filtered: Vec<ClipboardItem> = all_items
+            .into_iter()
+            .filter(|item| {
+                if let Some(cid) = col_f {
+                    if item.collection_id != Some(cid) {
+                        return false;
+                    }
+                }
+                match type_f {
+                    HistoryTypeFilter::All => true,
+                    HistoryTypeFilter::Text => item.item_type == ClipboardItemType::Text,
+                    HistoryTypeFilter::Images => item.item_type == ClipboardItemType::Image,
+                    HistoryTypeFilter::Links => item.item_type == ClipboardItemType::Link,
+                    HistoryTypeFilter::Colors => item.item_type == ClipboardItemType::Color,
+                    HistoryTypeFilter::Files => item.item_type == ClipboardItemType::File,
+                }
+            })
+            .collect();
+
+        let items = fuzzy_filter_items(filtered, &query);
         *self.current_items.borrow_mut() = items.clone();
 
         // Also show matching replacement shortcuts at the top when searching
@@ -433,9 +1149,17 @@ impl MainWindowController {
             return;
         }
 
-        for item in &items {
-            let row = self.build_history_row(item);
+        for (idx, item) in items.iter().enumerate() {
+            let row = self.build_history_row(item, idx);
             self.history_list.append(&row);
+        }
+
+        // Prune cached image textures for deleted/expired items when showing unfiltered history
+        if query.trim().is_empty() {
+            let live_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
+            self.image_cache
+                .borrow_mut()
+                .retain(|id, _| live_ids.contains(id.as_str()));
         }
     }
 
@@ -471,46 +1195,106 @@ impl MainWindowController {
         ListBoxRow::builder().child(&card).build()
     }
 
-    fn build_history_row(&self, item: &ClipboardItem) -> ListBoxRow {
+    fn build_history_row(&self, item: &ClipboardItem, row_idx: usize) -> ListBoxRow {
         let card = GtkBox::new(Orientation::Horizontal, 10);
         card.add_css_class("cc-card");
         if item.is_pinned {
             card.add_css_class("cc-card-pinned");
         }
 
+        if self.multi_select_mode.get() {
+            let cb = CheckButton::new();
+            cb.set_active(self.selected_ids.borrow().contains(&item.id));
+            let c = self.clone();
+            let id_sel = item.id.clone();
+            cb.connect_toggled(move |b| {
+                let mut list = c.selected_ids.borrow_mut();
+                if b.is_active() {
+                    if !list.contains(&id_sel) {
+                        list.push(id_sel.clone());
+                    }
+                } else {
+                    list.retain(|x| x != &id_sel);
+                }
+            });
+            card.append(&cb);
+        }
+
+        if row_idx < 9 {
+            let num_lbl = Label::new(Some(&format!("{}", row_idx + 1)));
+            num_lbl.add_css_class("cc-meta");
+            num_lbl.set_valign(Align::Center);
+            num_lbl.set_width_chars(2);
+            card.append(&num_lbl);
+        }
+
+        if item.item_type == ClipboardItemType::Color {
+            if let Some((r, g, b)) = parse_color_rgb(&item.content) {
+                let swatch = gtk4::DrawingArea::new();
+                swatch.set_content_width(24);
+                swatch.set_content_height(24);
+                swatch.set_valign(Align::Center);
+                swatch.set_draw_func(move |_, cr, w, h| {
+                    cr.set_source_rgb(r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+                    cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                    let _ = cr.fill();
+                });
+                card.append(&swatch);
+            }
+        }
+
         // Left content column
         let content_box = GtkBox::new(Orientation::Vertical, 4);
         content_box.set_hexpand(true);
+        content_box.set_halign(Align::Fill);
 
         match item.item_type {
             ClipboardItemType::Image => {
-                if let Some(ref bytes) = item.image_bytes {
-                    if let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from(bytes)) {
-                        let pic = Picture::for_paintable(&tex);
-                        pic.set_can_shrink(true);
-                        pic.set_size_request(-1, 86);
-                        pic.set_halign(Align::Start);
-                        content_box.append(&pic);
-                    }
+                let cached_tex = self.image_cache.borrow().get(&item.id).cloned();
+                let tex = cached_tex.or_else(|| {
+                    item.image_bytes.as_ref().and_then(|bytes| {
+                        gdk::Texture::from_bytes(&glib::Bytes::from(bytes))
+                            .ok()
+                            .map(|t| {
+                                self.image_cache
+                                    .borrow_mut()
+                                    .insert(item.id.clone(), t.clone());
+                                t
+                            })
+                    })
+                });
+                if let Some(tex) = tex {
+                    let pic = Picture::for_paintable(&tex);
+                    pic.set_can_shrink(true);
+                    let img_sz = self.ctx.settings().clipboard_image_size.clamp(40, 200);
+                    pic.set_size_request(-1, img_sz);
+                    pic.set_halign(Align::Start);
+                    content_box.append(&pic);
                 }
                 let lbl = Label::new(Some(item.preview.as_deref().unwrap_or("Image")));
                 lbl.set_xalign(0.0);
                 lbl.add_css_class("cc-meta");
                 content_box.append(&lbl);
             }
-            ClipboardItemType::Text => {
+            ClipboardItemType::Text
+            | ClipboardItemType::Link
+            | ClipboardItemType::Color
+            | ClipboardItemType::File => {
                 let text = item.preview.as_deref().unwrap_or(&item.content);
                 let lbl = Label::new(Some(text));
                 lbl.set_xalign(0.0);
+                lbl.set_hexpand(true);
                 lbl.set_wrap(true);
+                lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
                 lbl.set_lines(3);
+                lbl.set_max_width_chars(46);
                 lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 lbl.add_css_class("cc-preview");
                 content_box.append(&lbl);
             }
         }
 
-        // Meta row (timestamp + badges)
+        // Meta row (timestamp + smart badges + source app + OCR)
         let meta_row = GtkBox::new(Orientation::Horizontal, 6);
         let ts = Label::new(Some(&format_timestamp(item.timestamp)));
         ts.add_css_class("cc-meta");
@@ -521,22 +1305,126 @@ impl MainWindowController {
             b.add_css_class("cc-badge");
             meta_row.append(&b);
         }
-        if item.html_content.is_some() {
-            let b = Label::new(Some("HTML"));
-            b.add_css_class("cc-badge");
+        match item.item_type {
+            ClipboardItemType::Image => {
+                let b = Label::new(Some("IMAGE"));
+                b.add_css_class("cc-badge");
+                meta_row.append(&b);
+            }
+            ClipboardItemType::Link => {
+                let dom = extract_url_domain(&item.content).unwrap_or_else(|| "LINK".into());
+                let b = Label::new(Some(&dom));
+                b.add_css_class("cc-badge");
+                meta_row.append(&b);
+            }
+            ClipboardItemType::Color => {
+                let b = Label::new(Some("COLOR"));
+                b.add_css_class("cc-badge");
+                meta_row.append(&b);
+            }
+            ClipboardItemType::File => {
+                let b = Label::new(Some("FILE"));
+                b.add_css_class("cc-badge");
+                meta_row.append(&b);
+            }
+            ClipboardItemType::Text => {
+                let b = Label::new(Some("TEXT"));
+                b.add_css_class("cc-badge");
+                meta_row.append(&b);
+            }
+        }
+        if let Some(ref app_name) = item.source_app {
+            let b = Label::new(Some(app_name));
+            b.add_css_class("cc-meta");
             meta_row.append(&b);
         }
-        if item.item_type == ClipboardItemType::Image {
-            let b = Label::new(Some("IMAGE"));
+        if item.ocr_text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            let b = Label::new(Some("OCR"));
             b.add_css_class("cc-badge");
             meta_row.append(&b);
         }
         content_box.append(&meta_row);
         card.append(&content_box);
 
-        // Action buttons (Pin + Delete)
+        // Action buttons
         let actions = GtkBox::new(Orientation::Horizontal, 4);
         actions.set_valign(Align::Center);
+
+        {
+            let prev_btn = Button::from_icon_name("document-edit-symbolic");
+            prev_btn.set_tooltip_text(Some("Preview / Edit / Transform"));
+            prev_btn.add_css_class("flat");
+            let c = self.clone();
+            let item_c = item.clone();
+            prev_btn.connect_clicked(move |_| {
+                c.set_suppress_auto_hide(true);
+                let c_upd = c.clone();
+                let c_cls = c.clone();
+                open_preview_dialog(
+                    &c.app,
+                    &c.window,
+                    c.ctx.clone(),
+                    item_c.clone(),
+                    Rc::new(move || c_upd.reload_history()),
+                    Rc::new(move || c_cls.set_suppress_auto_hide(false)),
+                );
+            });
+            actions.append(&prev_btn);
+        }
+
+        if item.item_type == ClipboardItemType::Link {
+            let open_btn = Button::from_icon_name("web-browser-symbolic");
+            open_btn.set_tooltip_text(Some("Open URL in browser"));
+            open_btn.add_css_class("flat");
+            let url_s = item.content.clone();
+            open_btn.connect_clicked(move |_| {
+                let _ = std::process::Command::new("xdg-open").arg(&url_s).spawn();
+            });
+            actions.append(&open_btn);
+        }
+
+        if item.item_type == ClipboardItemType::Image {
+            if let Some(ref png) = item.image_bytes {
+                let ocr_row_btn = Button::with_label("OCR");
+                ocr_row_btn.set_tooltip_text(Some("Extract Text (OCR)"));
+                ocr_row_btn.add_css_class("flat");
+                let c = self.clone();
+                let png_ocr = png.clone();
+                let item_id = item.id.clone();
+                ocr_row_btn.connect_clicked(move |_| {
+                    let c_done = c.clone();
+                    open_ocr_result_dialog(
+                        &c.app,
+                        c.ctx.clone(),
+                        png_ocr.clone(),
+                        Some(item_id.clone()),
+                        Rc::new(move |_| c_done.reload_history()),
+                    );
+                });
+                actions.append(&ocr_row_btn);
+
+                let save_btn = Button::from_icon_name("document-save-symbolic");
+                save_btn.set_tooltip_text(Some("Save Image As…"));
+                save_btn.add_css_class("flat");
+                let c = self.clone();
+                let png_bytes = png.clone();
+                let ts = item.timestamp;
+                save_btn.connect_clicked(move |_| {
+                    c.save_image_dialog(&png_bytes, ts);
+                });
+                actions.append(&save_btn);
+            }
+        } else if item.html_content.is_some() {
+            let plain_btn = Button::from_icon_name("edit-paste-symbolic");
+            plain_btn.set_tooltip_text(Some("Paste as unformatted plain text"));
+            plain_btn.add_css_class("flat");
+            let c = self.clone();
+            let plain_text = item.content.clone();
+            plain_btn.connect_clicked(move |_| {
+                c.paste_text_and_hide(&plain_text);
+            });
+            actions.append(&plain_btn);
+        }
 
         let pin_btn = Button::from_icon_name(if item.is_pinned {
             "view-pin-symbolic"
@@ -583,7 +1471,7 @@ impl MainWindowController {
             drag_source.connect_prepare(move |_, _, _| {
                 Some(gdk::ContentProvider::for_value(&payload.to_value()))
             });
-        } else if item.item_type == ClipboardItemType::Text {
+        } else if item.item_type != ClipboardItemType::Image {
             drag_source.set_actions(gdk::DragAction::COPY);
             let text_val = item.content.clone();
             drag_source.connect_prepare(move |_, _, _| {
@@ -649,6 +1537,7 @@ impl MainWindowController {
     }
 
     pub fn reload_replacements(&self) {
+        self.replacements_dirty.set(false);
         while let Some(child) = self.replacements_list.first_child() {
             self.replacements_list.remove(&child);
         }
@@ -801,31 +1690,270 @@ impl MainWindowController {
         }
     }
 
+    fn save_image_dialog(&self, png_bytes: &[u8], timestamp: i64) {
+        let filter = FileFilter::new();
+        filter.set_name(Some("PNG Images (*.png)"));
+        filter.add_mime_type("image/png");
+        filter.add_pattern("*.png");
+        let filters = gio::ListStore::new::<FileFilter>();
+        filters.append(&filter);
+
+        let fd = FileDialog::builder()
+            .title("Save Clipboard Image")
+            .initial_name(format!("clipcoffer-image-{timestamp}.png"))
+            .filters(&filters)
+            .build();
+
+        self.suppress_auto_hide.set(true);
+        let bytes = png_bytes.to_vec();
+        let c = self.clone();
+        fd.save(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            c.suppress_auto_hide.set(false);
+            if let Ok(file) = res {
+                if let Some(path) = file.path() {
+                    match std::fs::write(&path, &bytes) {
+                        Ok(()) => {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image.png");
+                            c.show_toast(&format!("Saved {name}"));
+                        }
+                        Err(e) => c.show_toast(&format!("Save failed: {e}")),
+                    }
+                }
+            }
+        });
+    }
+
     fn select_and_paste_clipboard_item(&self, item: &ClipboardItem) {
         match item.item_type {
             ClipboardItemType::Image => {
                 if let Some(ref png) = item.image_bytes {
-                    let _ = write_clipboard_png(self.ctx.session, &self.ctx.write_guard, png);
+                    self.ctx.write_guard.mark_written(png);
+                    if let (Some(display), Ok(tex)) = (
+                        gdk::Display::default(),
+                        gdk::Texture::from_bytes(&glib::Bytes::from(png)),
+                    ) {
+                        display.clipboard().set_texture(&tex);
+                    }
                 }
             }
-            ClipboardItemType::Text => {
-                let _ = write_clipboard_text(self.ctx.session, &self.ctx.write_guard, &item.content);
+            ClipboardItemType::Text
+            | ClipboardItemType::Link
+            | ClipboardItemType::Color
+            | ClipboardItemType::File => {
+                self.ctx.write_guard.mark_written(item.content.as_bytes());
+                let plain_only = self.ctx.settings().paste_as_plain_text;
+                if let Some(display) = gdk::Display::default() {
+                    if !plain_only {
+                        if let Some(ref html) = item.html_content {
+                            let html_provider = gdk::ContentProvider::for_bytes(
+                                "text/html",
+                                &glib::Bytes::from(html.as_bytes()),
+                            );
+                            let plain_provider = gdk::ContentProvider::for_bytes(
+                                "text/plain;charset=utf-8",
+                                &glib::Bytes::from(item.content.as_bytes()),
+                            );
+                            let union =
+                                gdk::ContentProvider::new_union(&[html_provider, plain_provider]);
+                            let _ = display.clipboard().set_content(Some(&union));
+                        } else {
+                            display.clipboard().set_text(&item.content);
+                        }
+                    } else {
+                        display.clipboard().set_text(&item.content);
+                    }
+                }
             }
         }
         self.window.set_visible(false);
-        let session = self.ctx.session;
-        std::thread::spawn(move || {
-            let _ = simulate_paste(session);
-        });
+        if self.ctx.settings().auto_paste {
+            let session = self.ctx.session;
+            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                std::thread::spawn(move || {
+                    if let Err(err) = simulate_paste(session) {
+                        tracing::warn!("Auto-paste failed: {err}");
+                    }
+                });
+            });
+        }
     }
 
     fn paste_text_and_hide(&self, text: &str) {
-        let _ = write_clipboard_text(self.ctx.session, &self.ctx.write_guard, text);
+        self.ctx.write_guard.mark_written(text.as_bytes());
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(text);
+        }
         self.window.set_visible(false);
-        let session = self.ctx.session;
-        std::thread::spawn(move || {
-            let _ = simulate_paste(session);
-        });
+        if self.ctx.settings().auto_paste {
+            let session = self.ctx.session;
+            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                std::thread::spawn(move || {
+                    if let Err(err) = simulate_paste(session) {
+                        tracing::warn!("Auto-paste failed: {err}");
+                    }
+                });
+            });
+        }
+    }
+
+    fn open_inline_collection_editor(&self, rename_id: Option<i64>) {
+        self.editing_collection_id.set(rename_id);
+        if let Some(cid) = rename_id {
+            let current_name = self
+                .ctx
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.get_collections().ok())
+                .and_then(|cols| cols.into_iter().find(|c| c.id == cid).map(|c| c.name))
+                .unwrap_or_default();
+            self.col_entry.set_text(&current_name);
+            self.col_save_btn.set_label("Rename");
+        } else {
+            self.col_entry.set_text("");
+            self.col_save_btn.set_label("Create");
+        }
+        self.collection_edit_bar.set_visible(true);
+        self.col_entry.grab_focus();
+        self.col_entry.set_position(-1);
+    }
+
+    fn close_inline_collection_editor(&self) {
+        self.collection_edit_bar.set_visible(false);
+        self.editing_collection_id.set(None);
+        self.search_entry.grab_focus();
+    }
+
+    fn submit_inline_collection_editor(&self) {
+        let name = self.col_entry.text().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let edit_id = self.editing_collection_id.get();
+        let res = self
+            .ctx
+            .db
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|db| match edit_id {
+                Some(cid) => db.rename_collection(cid, &name).map(|_| None).map_err(|e| e.to_string()),
+                None => db
+                    .create_collection(&name, "#38bdf8")
+                    .map(|col| Some(col.id))
+                    .map_err(|e| e.to_string()),
+            });
+        self.close_inline_collection_editor();
+        match res {
+            Err(err) => self.show_toast(&format!("Error: {err}")),
+            Ok(created_id) => {
+                tracing::info!("Saved collection '{}'", name);
+                let target_id = edit_id.or(created_id);
+                if let Some(tid) = target_id {
+                    self.collection_filter.set(Some(tid));
+                    self.ctx.set_active_collection(Some(tid));
+                }
+                self.reload_collections();
+                self.reload_history();
+                self.show_toast(&if edit_id.is_some() {
+                    format!("Renamed collection to '{}'", name)
+                } else {
+                    format!("Created collection '{}'", name)
+                });
+            }
+        }
+    }
+
+    fn delete_collection_by_id(&self, cid: i64) {
+        let res = self
+            .ctx
+            .db
+            .lock()
+            .map_err(|e| e.to_string())
+            .and_then(|db| db.delete_collection(cid).map_err(|e| e.to_string()));
+        match res {
+            Err(err) => self.show_toast(&format!("Error: {err}")),
+            Ok(()) => {
+                tracing::info!("Deleted collection id={cid}");
+                if self.collection_filter.get() == Some(cid) {
+                    self.collection_filter.set(None);
+                    self.ctx.set_active_collection(None);
+                }
+                self.reload_collections();
+                self.reload_history();
+                self.show_toast("Collection deleted");
+            }
+        }
+    }
+
+    fn merge_selected_and_paste(&self, sep: &str) {
+        let sel_ids = self.selected_ids.borrow().clone();
+        if sel_ids.is_empty() {
+            self.show_toast("Select items first");
+            return;
+        }
+        let items = self.current_items.borrow();
+        let parts: Vec<String> = sel_ids
+            .iter()
+            .filter_map(|id| items.iter().find(|i| &i.id == id))
+            .filter(|i| i.item_type != ClipboardItemType::Image)
+            .map(|i| i.content.clone())
+            .collect();
+        drop(items);
+        if parts.is_empty() {
+            self.show_toast("No text items selected to merge");
+            return;
+        }
+        let merged = parts.join(sep);
+        tracing::info!("Merged {} selected clipboard items", parts.len());
+        self.paste_text_and_hide(&merged);
+    }
+
+    fn start_paste_stack(&self) {
+        let sel_ids = self.selected_ids.borrow().clone();
+        if sel_ids.is_empty() {
+            self.show_toast("Select items first for Paste Stack");
+            return;
+        }
+        let items = self.current_items.borrow();
+        let queued: Vec<ClipboardItem> = sel_ids
+            .iter()
+            .filter_map(|id| items.iter().find(|i| &i.id == id).cloned())
+            .collect();
+        drop(items);
+        if queued.is_empty() {
+            return;
+        }
+        let total = queued.len();
+        *self.paste_stack.borrow_mut() = queued;
+        self.stack_hud_lbl
+            .set_text(&format!("Sequential Paste Stack: {total} item(s) remaining"));
+        self.stack_hud.set_visible(true);
+        tracing::info!("Started Sequential Paste Stack with {total} item(s)");
+    }
+
+    fn paste_next_from_stack(&self) {
+        let next = {
+            let mut stack = self.paste_stack.borrow_mut();
+            if stack.is_empty() {
+                None
+            } else {
+                Some((stack.remove(0), stack.len()))
+            }
+        };
+        if let Some((item, remaining)) = next {
+            if remaining == 0 {
+                self.stack_hud.set_visible(false);
+            } else {
+                self.stack_hud_lbl
+                    .set_text(&format!("Sequential Paste Stack: {remaining} item(s) remaining"));
+            }
+            self.select_and_paste_clipboard_item(&item);
+        } else {
+            self.stack_hud.set_visible(false);
+        }
     }
 }
 

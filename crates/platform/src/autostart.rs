@@ -36,7 +36,7 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
          Type=Application\n\
          Name={APP_NAME}\n\
          Comment=Fast Native Linux Clipboard Manager & Drag-Drop Shelf\n\
-         Exec=\"{exe}\"\n\
+         Exec=\"{exe}\" --background\n\
          Icon={APP_ID}\n\
          Terminal=false\n\
          Categories=Utility;\n\

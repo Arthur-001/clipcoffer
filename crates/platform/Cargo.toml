@@ -17,3 +17,4 @@ x11rb.workspace = true
 ksni.workspace = true
 ashpd.workspace = true
 futures-lite = "2"
+evdev.workspace = true

@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            deb_arch: amd64
+            build_appimage: true
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            deb_arch: arm64
+            build_appimage: false
+
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev pkg-config rpm desktop-file-utils
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Install packaging tools
+        run: |
+          cargo install cargo-deb --locked
+          cargo install cargo-generate-rpm --locked
+
+      - name: Build .deb package
+        run: |
+          mkdir -p dist
+          cargo deb -p clipcoffer --no-build --output "dist/clipcoffer_${{ steps.ver.outputs.version }}-1_${{ matrix.deb_arch }}.deb"
+          dpkg-deb -c "dist/clipcoffer_${{ steps.ver.outputs.version }}-1_${{ matrix.deb_arch }}.deb"
+
+      - name: Build .rpm package
+        run: |
+          cargo generate-rpm -p crates/app --output "dist/clipcoffer-${{ steps.ver.outputs.version }}-1.${{ matrix.arch }}.rpm"
+          rpm -qlp "dist/clipcoffer-${{ steps.ver.outputs.version }}-1.${{ matrix.arch }}.rpm"
+
+      - name: Build .tar.gz bundle
+        run: |
+          STAGE="stage/clipcoffer-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/icons"
+          cp target/release/clipcoffer "$STAGE/"
+          cp packaging/io.github.clipcoffer.ClipCoffer.desktop "$STAGE/"
+          cp assets/icons/clipcoffer-*.png "$STAGE/icons/"
+          cp README.md LICENSE "$STAGE/"
+          cat <<'EOF' > "$STAGE/install.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          sudo install -Dm755 "$DIR/clipcoffer" /usr/local/bin/clipcoffer
+          sudo install -Dm644 "$DIR/io.github.clipcoffer.ClipCoffer.desktop" /usr/local/share/applications/io.github.clipcoffer.ClipCoffer.desktop
+          for sz in 32 64 128 256 512; do
+            sudo install -Dm644 "$DIR/icons/clipcoffer-${sz}.png" "/usr/local/share/icons/hicolor/${sz}x${sz}/apps/io.github.clipcoffer.ClipCoffer.png"
+          done
+          sudo gtk-update-icon-cache -f /usr/local/share/icons/hicolor || true
+          sudo update-desktop-database /usr/local/share/applications || true
+          echo "ClipCoffer installed to /usr/local/bin/clipcoffer"
+          EOF
+          chmod +x "$STAGE/install.sh"
+          tar -czf "dist/clipcoffer-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}.tar.gz" -C stage "clipcoffer-${{ steps.ver.outputs.version }}-linux-${{ matrix.arch }}"
+
+      - name: Build AppImage (x86_64)
+        if: matrix.build_appimage
+        run: |
+          APPDIR="AppDir"
+          mkdir -p "$APPDIR/usr/bin"
+          cp target/release/clipcoffer "$APPDIR/usr/bin/clipcoffer"
+          cp packaging/io.github.clipcoffer.ClipCoffer.desktop "$APPDIR/io.github.clipcoffer.ClipCoffer.desktop"
+          cp assets/icons/clipcoffer-256.png "$APPDIR/io.github.clipcoffer.ClipCoffer.png"
+          for sz in 32 64 128 256 512; do
+            mkdir -p "$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps"
+            cp "assets/icons/clipcoffer-${sz}.png" "$APPDIR/usr/share/icons/hicolor/${sz}x${sz}/apps/io.github.clipcoffer.ClipCoffer.png"
+          done
+          cat <<'EOF' > "$APPDIR/AppRun"
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/clipcoffer" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+          curl -fsSL -o appimagetool.AppImage "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage "$APPDIR" "dist/ClipCoffer-${{ steps.ver.outputs.version }}-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Determine tag
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: "ClipCoffer ${{ steps.ver.outputs.tag }}"
+          generate_release_notes: true
+          files: artifacts/*

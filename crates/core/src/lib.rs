@@ -1,10 +1,16 @@
+pub mod archive;
 pub mod backup;
+pub mod content;
 pub mod crypto;
 pub mod database;
 pub mod error;
+pub mod image_tools;
 pub mod keyring;
 pub mod models;
+pub mod ocr;
 pub mod shelf;
+pub mod symbols;
+pub mod template;
 
 use std::path::PathBuf;
 
@@ -45,6 +51,7 @@ mod tests {
                 preview: None,
                 html_content: Some("<b>alpha</b>".into()),
                 image_bytes: None,
+                source_app: None,
             })
             .unwrap();
         let b = db
@@ -54,6 +61,7 @@ mod tests {
                 preview: None,
                 html_content: None,
                 image_bytes: None,
+                source_app: None,
             })
             .unwrap();
         let c = db
@@ -63,6 +71,7 @@ mod tests {
                 preview: None,
                 html_content: None,
                 image_bytes: None,
+                source_app: None,
             })
             .unwrap();
 
@@ -100,6 +109,7 @@ mod tests {
                 preview: None,
                 html_content: None,
                 image_bytes: None,
+                source_app: None,
             })
             .unwrap();
         let deleted = db.cleanup_old_items(1).unwrap();
@@ -249,5 +259,121 @@ mod tests {
         assert_eq!(repls[0].shortcut, "legpw");
         assert_eq!(repls[0].content, "my-legacy-password");
         assert!(repls[0].is_secret);
+    }
+
+    #[test]
+    fn content_classification_transforms_and_fuzzy_search() {
+        use crate::content::{
+            apply_text_transform, classify_text, extract_url_domain, format_hex, format_hsl,
+            format_rgb, fuzzy_filter_items, parse_color_rgb, TextTransform,
+        };
+
+        assert_eq!(classify_text("https://github.com/rust-lang"), ClipboardItemType::Link);
+        assert_eq!(extract_url_domain("https://www.github.com/foo").as_deref(), Some("github.com"));
+        assert_eq!(classify_text("#38bdf8"), ClipboardItemType::Color);
+        assert_eq!(parse_color_rgb("#38bdf8"), Some((56, 189, 248)));
+        assert_eq!(format_hex(56, 189, 248), "#38BDF8");
+        assert_eq!(format_rgb(56, 189, 248), "rgb(56, 189, 248)");
+        assert!(format_hsl(56, 189, 248).starts_with("hsl("));
+        assert_eq!(classify_text("hello world"), ClipboardItemType::Text);
+
+        assert_eq!(apply_text_transform("hello world", TextTransform::Uppercase).unwrap(), "HELLO WORLD");
+        assert_eq!(apply_text_transform("hello world", TextTransform::TitleCase).unwrap(), "Hello World");
+        assert_eq!(apply_text_transform("  a \n b  ", TextTransform::TrimWhitespace).unwrap(), "a\nb");
+        assert_eq!(
+            apply_text_transform(r#"{"a":1}"#, TextTransform::PrettyJson).unwrap(),
+            "{\n  \"a\": 1\n}"
+        );
+        assert_eq!(apply_text_transform("<b>hi</b>", TextTransform::StripHtml).unwrap(), "hi");
+
+        let key = SecretCipher::generate_key_bytes();
+        let db = Database::open_in_memory(&key).unwrap();
+        let item = db
+            .add_item(NewClipboardItem {
+                content: "ClipCoffer Native Linux".into(),
+                item_type: ClipboardItemType::Text,
+                preview: None,
+                html_content: None,
+                image_bytes: None,
+                source_app: Some("firefox".into()),
+            })
+            .unwrap();
+        let hits = fuzzy_filter_items(vec![item], "clpnv");
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn template_placeholders_and_cursor_offset() {
+        use crate::template::expand_template;
+
+        let res = expand_template("Hello {clipboard}! [{cursor}]", Some("World"));
+        assert_eq!(res.text, "Hello World! []");
+        assert_eq!(res.cursor_back_steps, 1);
+
+        let date_res = expand_template("Date: {date:%Y}", None);
+        assert!(date_res.text.starts_with("Date: 20"));
+        assert_eq!(date_res.cursor_back_steps, 0);
+    }
+
+    #[test]
+    fn symbols_and_collections_and_recent_persistence() {
+        use crate::symbols::{search_emojis, search_math_symbols};
+
+        let math = search_math_symbols("integral", "All");
+        assert!(math.iter().any(|s| s.glyph == "∫"));
+        let emojis = search_emojis("fire", "All", 20);
+        assert!(emojis.iter().any(|s| s.glyph == "🔥"));
+
+        let key = SecretCipher::generate_key_bytes();
+        let db = Database::open_in_memory(&key).unwrap();
+        let col = db.create_collection("Work", "#38bdf8").unwrap();
+        assert_eq!(db.get_collections().unwrap().len(), 1);
+        db.rename_collection(col.id, "Projects").unwrap();
+        assert_eq!(db.get_collections().unwrap()[0].name, "Projects");
+
+        db.record_recent_symbol("∫", "math").unwrap();
+        db.record_recent_symbol("🔥", "emoji").unwrap();
+        let recents = db.get_recent_symbols(10).unwrap();
+        assert_eq!(recents.len(), 2);
+        assert_eq!(recents[0].symbol, "🔥");
+    }
+
+    #[test]
+    fn archive_and_image_tools_roundtrip() {
+        use crate::archive::{compress_paths, ArchiveFormat};
+        use crate::image_tools::{process_image_file, ImageOutputFormat, ImageProcessOptions};
+
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("hello.txt");
+        std::fs::write(&f1, b"clipcoffer archive test").unwrap();
+
+        let zip_out = dir.path().join("bundle.zip");
+        compress_paths(&[f1.clone()], &zip_out, ArchiveFormat::Zip).unwrap();
+        assert!(zip_out.exists());
+        assert!(std::fs::metadata(&zip_out).unwrap().len() > 20);
+
+        let tgz_out = dir.path().join("bundle.tar.gz");
+        compress_paths(&[f1], &tgz_out, ArchiveFormat::TarGz).unwrap();
+        assert!(tgz_out.exists());
+
+        // Generate a 20x10 PNG and resize to 50% JPEG
+        let img = image::RgbaImage::from_pixel(20, 10, image::Rgba([56, 189, 248, 255]));
+        let src_png = dir.path().join("sample.png");
+        img.save(&src_png).unwrap();
+        let dst_jpg = dir.path().join("sample_small.jpg");
+        let summary = process_image_file(
+            &src_png,
+            &dst_jpg,
+            &ImageProcessOptions {
+                scale_percent: Some(50),
+                format: ImageOutputFormat::Jpeg,
+                quality: 80,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.orig_dims, (20, 10));
+        assert_eq!(summary.new_dims, (10, 5));
+        assert!(dst_jpg.exists());
     }
 }

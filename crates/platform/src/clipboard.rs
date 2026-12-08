@@ -1,12 +1,13 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::{self, ConnectionExt as _, SelectionEventMask};
-use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, CreateWindowAux, WindowClass};
 use x11rb::protocol::Event;
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
@@ -14,25 +15,149 @@ use clipcoffer_core::{ClipboardItemType, NewClipboardItem};
 
 use crate::session::SessionType;
 
-/// Tracks hashes of clipboard payloads written by ClipCoffer itself so the monitor
-/// does not re-capture our own programmatic writes as duplicates.
+/// Live-updatable privacy filter for the clipboard monitor.
+#[derive(Clone)]
+pub struct ClipboardFilterConfig {
+    inner: Arc<RwLock<(Vec<String>, bool)>>,
+}
+
+impl Default for ClipboardFilterConfig {
+    fn default() -> Self {
+        Self::new(clipcoffer_core::default_ignored_apps(), true)
+    }
+}
+
+impl ClipboardFilterConfig {
+    pub fn new(ignored_apps: Vec<String>, ignore_incognito: bool) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new((ignored_apps, ignore_incognito))),
+        }
+    }
+
+    pub fn update(&self, ignored_apps: Vec<String>, ignore_incognito: bool) {
+        if let Ok(mut guard) = self.inner.write() {
+            *guard = (ignored_apps, ignore_incognito);
+        }
+    }
+
+    pub fn should_ignore_source(&self, app_class: Option<&str>, window_title: Option<&str>) -> bool {
+        let Ok(guard) = self.inner.read() else {
+            return false;
+        };
+        let (ref apps, ignore_incognito) = *guard;
+        if let Some(app) = app_class {
+            let lower = app.to_ascii_lowercase();
+            if apps.iter().any(|blocked| {
+                !blocked.trim().is_empty() && lower.contains(&blocked.trim().to_ascii_lowercase())
+            }) {
+                return true;
+            }
+        }
+        if ignore_incognito {
+            if let Some(title) = window_title {
+                let lower = title.to_ascii_lowercase();
+                if lower.contains("incognito")
+                    || lower.contains("private browsing")
+                    || lower.contains("inprivate")
+                    || lower.contains("tor browser")
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn has_sensitive_mime(targets: &str) -> bool {
+    let lower = targets.to_ascii_lowercase();
+    lower.contains("x-kde-passwordmanagerhint")
+        || lower.contains("application/x-password")
+        || lower.contains("org.gnome.password")
+}
+
+/// Queries X11 `_NET_ACTIVE_WINDOW` -> `(WM_CLASS, _NET_WM_NAME)`.
+fn query_x11_active_window_info(
+    conn: &impl Connection,
+    root: u32,
+) -> (Option<String>, Option<String>) {
+    let Some(active_atom) = conn
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return (None, None);
+    };
+    let Some(prop) = conn
+        .get_property(false, root, active_atom.atom, AtomEnum::WINDOW, 0, 1)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        return (None, None);
+    };
+    let Some(win) = prop
+        .value32()
+        .and_then(|mut it| it.next())
+        .filter(|&w| w != 0)
+    else {
+        return (None, None);
+    };
+
+    let wm_class = conn
+        .get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 128)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| {
+            let parts: Vec<&str> = r
+                .value
+                .split(|&b| b == 0)
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .filter(|s| !s.is_empty())
+                .collect();
+            parts.last().or(parts.first()).map(|s| (*s).to_string())
+        });
+
+    let title = conn
+        .intern_atom(false, b"_NET_WM_NAME")
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|a| {
+            conn.get_property(false, win, a.atom, AtomEnum::ANY, 0, 256)
+                .ok()
+                .and_then(|c| c.reply().ok())
+        })
+        .and_then(|r| String::from_utf8(r.value).ok())
+        .filter(|s| !s.is_empty());
+
+    (wm_class, title)
+}
+
+/// Tracks hashes and a short suppression window for clipboard payloads written by ClipCoffer
+/// itself so the monitor does not re-capture our own programmatic writes as duplicates.
 #[derive(Clone, Default)]
 pub struct SelfWriteGuard {
-    last_hash: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<(Option<String>, Option<Instant>)>>,
 }
 
 impl SelfWriteGuard {
     pub fn mark_written(&self, payload: &[u8]) {
-        if let Ok(mut guard) = self.last_hash.lock() {
-            *guard = Some(sha256_hex(payload));
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = (
+                Some(sha256_hex(payload)),
+                Some(Instant::now() + Duration::from_millis(800)),
+            );
         }
     }
 
     pub fn should_ignore(&self, payload: &[u8]) -> bool {
         let hash = sha256_hex(payload);
-        if let Ok(mut guard) = self.last_hash.lock() {
-            if guard.as_deref() == Some(hash.as_str()) {
-                *guard = None;
+        if let Ok(mut guard) = self.state.lock() {
+            let within_window = guard
+                .1
+                .map(|until| Instant::now() <= until)
+                .unwrap_or(false);
+            if within_window || guard.0.as_deref() == Some(hash.as_str()) {
+                guard.0 = None;
                 return true;
             }
         }
@@ -56,6 +181,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 pub fn spawn_clipboard_monitor(
     session: SessionType,
     guard: SelfWriteGuard,
+    filter: ClipboardFilterConfig,
 ) -> mpsc::UnboundedReceiver<NewClipboardItem> {
     let (tx, rx) = mpsc::unbounded_channel();
 
@@ -64,7 +190,7 @@ pub fn spawn_clipboard_monitor(
             std::thread::Builder::new()
                 .name("clipcoffer-x11-clipmon".into())
                 .spawn(move || {
-                    if let Err(err) = run_x11_monitor(tx, guard) {
+                    if let Err(err) = run_x11_monitor(tx, guard, filter) {
                         tracing::error!("X11 clipboard monitor exited: {err}");
                     }
                 })
@@ -91,6 +217,7 @@ pub fn spawn_clipboard_monitor(
 fn run_x11_monitor(
     tx: mpsc::UnboundedSender<NewClipboardItem>,
     guard: SelfWriteGuard,
+    filter: ClipboardFilterConfig,
 ) -> anyhow::Result<()> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let screen = &conn.setup().roots[screen_num];
@@ -126,9 +253,12 @@ fn run_x11_monitor(
     let mut last_hash = String::new();
 
     // Capture initial clipboard content once on startup
-    if let Some((item, hash)) = read_x11_clipboard(&guard) {
-        last_hash = hash;
-        let _ = tx.send(item);
+    let (init_app, init_title) = query_x11_active_window_info(&conn, screen.root);
+    if !filter.should_ignore_source(init_app.as_deref(), init_title.as_deref()) {
+        if let Some((item, hash)) = read_x11_clipboard(&guard, init_app) {
+            last_hash = hash;
+            let _ = tx.send(item);
+        }
     }
 
     loop {
@@ -136,7 +266,15 @@ fn run_x11_monitor(
         if let Event::XfixesSelectionNotify(_) = event {
             // Brief settle delay for apps that claim ownership right before serving targets
             std::thread::sleep(std::time::Duration::from_millis(35));
-            if let Some((item, hash)) = read_x11_clipboard(&guard) {
+            let (source_app, active_title) = query_x11_active_window_info(&conn, screen.root);
+            if filter.should_ignore_source(source_app.as_deref(), active_title.as_deref()) {
+                tracing::info!(
+                    "Privacy filter skipped clipboard capture from app={:?}",
+                    source_app
+                );
+                continue;
+            }
+            if let Some((item, hash)) = read_x11_clipboard(&guard, source_app) {
                 if hash != last_hash {
                     last_hash = hash;
                     if tx.send(item).is_err() {
@@ -150,7 +288,10 @@ fn run_x11_monitor(
     Ok(())
 }
 
-fn read_x11_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, String)> {
+fn read_x11_clipboard(
+    guard: &SelfWriteGuard,
+    source_app: Option<String>,
+) -> Option<(NewClipboardItem, String)> {
     let targets_out = Command::new("xclip")
         .args(["-selection", "clipboard", "-t", "TARGETS", "-o"])
         .output()
@@ -159,6 +300,10 @@ fn read_x11_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, Strin
         return None;
     }
     let targets = String::from_utf8_lossy(&targets_out.stdout);
+    if has_sensitive_mime(&targets) {
+        tracing::info!("Privacy filter skipped sensitive clipboard MIME payload (X11)");
+        return None;
+    }
 
     // Prefer image/png if no UTF8_STRING/text/plain is advertised, or if explicitly an image copy
     let has_text = targets.contains("UTF8_STRING")
@@ -183,6 +328,7 @@ fn read_x11_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, Strin
                 preview: Some(format!("Image ({} KB)", (img_out.stdout.len() + 1023) / 1024)),
                 html_content: None,
                 image_bytes: Some(img_out.stdout),
+                source_app,
             };
             return Some((item, hash));
         }
@@ -218,6 +364,7 @@ fn read_x11_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, Strin
                 preview: None,
                 html_content,
                 image_bytes: None,
+                source_app,
             };
             return Some((item, hash));
         }
@@ -275,6 +422,10 @@ fn read_wayland_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, S
         return None;
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
+    if has_sensitive_mime(&types) {
+        tracing::info!("Privacy filter skipped sensitive clipboard MIME payload (Wayland)");
+        return None;
+    }
     let has_text = types.contains("text/plain") || types.contains("UTF8_STRING");
     let has_png = types.contains("image/png");
     let has_html = types.contains("text/html");
@@ -295,6 +446,7 @@ fn read_wayland_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, S
                 preview: Some(format!("Image ({} KB)", (img_out.stdout.len() + 1023) / 1024)),
                 html_content: None,
                 image_bytes: Some(img_out.stdout),
+                source_app: None,
             };
             return Some((item, hash));
         }
@@ -327,6 +479,7 @@ fn read_wayland_clipboard(guard: &SelfWriteGuard) -> Option<(NewClipboardItem, S
                 preview: None,
                 html_content,
                 image_bytes: None,
+                source_app: None,
             };
             return Some((item, hash));
         }

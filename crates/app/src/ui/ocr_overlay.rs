@@ -21,6 +21,12 @@ use crate::state::AppContext;
 
 const LIVE_OCR_TITLE: &str = "ClipCoffer Live OCR";
 const OCR_RESULT_TITLE: &str = "ClipCoffer — OCR Text Extractor";
+const OCR_ERROR_TITLE: &str = "OCR Error";
+const COLOR_PICKER_OVERLAY_TITLE: &str = "ClipCoffer Color Picker";
+
+thread_local! {
+    static OCR_LAUNCH_GEN: Cell<u64> = const { Cell::new(0) };
+}
 
 fn close_windows_by_titles(app: &adw::Application, titles: &[&str]) -> bool {
     let mut closed_any = false;
@@ -47,7 +53,7 @@ fn format_lang_button_label(selected: &[String], installed: &[String]) -> String
         return "Installed Languages".to_string();
     }
     if selected.is_empty() {
-        return "en".to_string();
+        return "Select…".to_string();
     }
     selected
         .iter()
@@ -60,11 +66,26 @@ fn format_lang_button_label(selected: &[String], installed: &[String]) -> String
 /// Captures the screen, lets the user drag a selection box, crops to PNG, runs local Tesseract OCR,
 /// and opens the OCR Result dialog with language switcher + Copy/Paste actions.
 pub fn start_live_screen_ocr(app: &adw::Application, ctx: AppContext, on_copied: Rc<dyn Fn(String)>) {
-    let closed_existing = close_windows_by_titles(app, &[LIVE_OCR_TITLE, OCR_RESULT_TITLE]);
+    let gen = OCR_LAUNCH_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    let closed_existing = close_windows_by_titles(
+        app,
+        &[
+            LIVE_OCR_TITLE,
+            OCR_RESULT_TITLE,
+            OCR_ERROR_TITLE,
+            COLOR_PICKER_OVERLAY_TITLE,
+        ],
+    );
     if closed_existing {
         let app_c = app.clone();
         glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-            start_live_screen_ocr_inner(&app_c, ctx, on_copied);
+            if OCR_LAUNCH_GEN.with(|g| g.get()) == gen {
+                start_live_screen_ocr_inner(&app_c, ctx, on_copied);
+            }
         });
     } else {
         start_live_screen_ocr_inner(app, ctx, on_copied);
@@ -297,7 +318,7 @@ pub fn open_ocr_result_dialog(
     clipboard_item_id: Option<String>,
     on_copied: Rc<dyn Fn(String)>,
 ) {
-    close_windows_by_titles(app, &[OCR_RESULT_TITLE]);
+    close_windows_by_titles(app, &[OCR_RESULT_TITLE, OCR_ERROR_TITLE]);
 
     let settings = ctx.settings();
     let initial_langs = if settings.ocr_active_langs.is_empty() {
@@ -439,6 +460,8 @@ pub fn open_ocr_result_dialog(
     let lang_scroll = ScrolledWindow::builder()
         .max_content_height(260)
         .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
         .child(&lang_list_box)
         .build();
     lang_popover.set_child(Some(&lang_scroll));
@@ -701,3 +724,30 @@ fn show_ocr_error_dialog(app: &adw::Application, message: &str) {
 // Keep RefCell import used cleanly if extended later
 #[allow(dead_code)]
 type _UnusedRef = RefCell<()>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_ocr_language_button_labels() {
+        let installed = vec![
+            "eng".to_string(),
+            "chi_sim".to_string(),
+            "chi_tra".to_string(),
+        ];
+        assert_eq!(
+            format_lang_button_label(&["eng".to_string()], &installed),
+            "en"
+        );
+        assert_eq!(
+            format_lang_button_label(&["eng".to_string(), "chi_sim".to_string()], &installed),
+            "en+chi_sim"
+        );
+        assert_eq!(
+            format_lang_button_label(&installed, &installed),
+            "Installed Languages"
+        );
+        assert_eq!(format_lang_button_label(&[], &installed), "Select…");
+    }
+}

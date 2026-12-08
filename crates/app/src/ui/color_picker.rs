@@ -20,6 +20,11 @@ use crate::state::AppContext;
 
 const COLOR_PICKER_TITLE: &str = "ClipCoffer Color Picker";
 const COLOR_RESULT_TITLE: &str = "Color Picked";
+const LIVE_OCR_OVERLAY_TITLE: &str = "ClipCoffer Live OCR";
+
+thread_local! {
+    static COLOR_PICKER_LAUNCH_GEN: Cell<u64> = const { Cell::new(0) };
+}
 
 fn close_windows_by_titles(app: &adw::Application, titles: &[&str]) -> bool {
     let mut closed_any = false;
@@ -40,11 +45,21 @@ pub fn start_screen_color_picker(
     ctx: AppContext,
     on_picked: Rc<dyn Fn(String)>,
 ) {
-    let closed_existing = close_windows_by_titles(app, &[COLOR_PICKER_TITLE, COLOR_RESULT_TITLE]);
+    let gen = COLOR_PICKER_LAUNCH_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
+    let closed_existing = close_windows_by_titles(
+        app,
+        &[COLOR_PICKER_TITLE, COLOR_RESULT_TITLE, LIVE_OCR_OVERLAY_TITLE],
+    );
     if closed_existing {
         let app_c = app.clone();
         glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
-            start_screen_color_picker_inner(&app_c, ctx, on_picked);
+            if COLOR_PICKER_LAUNCH_GEN.with(|g| g.get()) == gen {
+                start_screen_color_picker_inner(&app_c, ctx, on_picked);
+            }
         });
     } else {
         start_screen_color_picker_inner(app, ctx, on_picked);

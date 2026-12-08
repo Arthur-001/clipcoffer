@@ -38,6 +38,7 @@ depends = "$auto, libgtk-4-1, libadwaita-1-0, xclip, wl-clipboard"
 recommends = "tesseract-ocr, tesseract-ocr-eng, wtype"
 section = "utils"
 priority = "optional"
+maintainer-scripts = "../../packaging/deb"
 assets = [
     ["../../target/release/clipcoffer", "usr/bin/clipcoffer", "755"],
     ["../../packaging/io.github.clipcoffer.ClipCoffer.desktop", "usr/share/applications/io.github.clipcoffer.ClipCoffer.desktop", "644"],

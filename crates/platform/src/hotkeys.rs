@@ -556,6 +556,117 @@ fn pin_windows_on_top_x11(target_title: &str) -> anyhow::Result<bool> {
     Ok(found && all_above)
 }
 
+/// Raises, pins above other windows (`_NET_WM_STATE_ABOVE`), and activates/focuses the X11
+/// window with `target_title` using `_NET_ACTIVE_WINDOW` (source=2) so Mutter/GNOME Shell
+/// brings it to the front even when invoked from a background global hotkey or D-Bus activation.
+pub fn activate_and_raise_window_by_title(session: SessionType, title: &'static str) {
+    if session != SessionType::X11 {
+        return;
+    }
+    std::thread::spawn(move || {
+        for delay in [20u64, 60, 140, 300] {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if activate_and_raise_x11(title).unwrap_or(false) {
+                break;
+            }
+        }
+    });
+}
+
+fn activate_and_raise_x11(target_title: &str) -> anyhow::Result<bool> {
+    use x11rb::protocol::xproto::InputFocus;
+
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+
+    let client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+    let wm_name_atom = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+    let utf8_atom = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let desktop_atom = conn.intern_atom(false, b"_NET_WM_DESKTOP")?.reply()?.atom;
+    let state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    let above_atom = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?.reply()?.atom;
+    let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+
+    let prop = conn
+        .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)?
+        .reply()?;
+    let my_pid = std::process::id();
+    let mut found = false;
+    let mut all_above = true;
+
+    if let Some(windows) = prop.value32() {
+        for win in windows {
+            let Ok(pid_reply) = conn
+                .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+                .reply()
+            else {
+                continue;
+            };
+            if pid_reply.value32().and_then(|mut v| v.next()) != Some(my_pid) {
+                continue;
+            }
+            let title = conn
+                .get_property(false, win, wm_name_atom, utf8_atom, 0, 128)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                })
+                .unwrap_or_default();
+            if title != target_title {
+                continue;
+            }
+            found = true;
+
+            let desktop_ev =
+                ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                desktop_ev,
+            );
+
+            let above_ev = ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 2, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                above_ev,
+            );
+
+            let active_ev = ClientMessageEvent::new(32, win, active_atom, [2, 0, 0, 0, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                active_ev,
+            );
+
+            let _ = conn.configure_window(win, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            let _ = conn.set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME);
+
+            let has_above = conn
+                .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 32)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().map(|mut atoms| atoms.any(|a| a == above_atom)))
+                .unwrap_or(false);
+            if !has_above {
+                all_above = false;
+            }
+        }
+    }
+    conn.flush()?;
+    Ok(found && all_above)
+}
+
 /// Returns `(wm_class_lowercase, wm_title)` of the top-level X11 application window currently
 /// under the mouse pointer. Used to verify drop targets safely (e.g. distinguish file managers
 /// from browsers, and detect drops onto the same directory).

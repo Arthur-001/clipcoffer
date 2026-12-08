@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+# Gracefully stop any running ClipCoffer instances before installing or upgrading
+if command -v pkill >/dev/null 2>&1; then
+    pkill -TERM -x clipcoffer 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 15 ]; do
+        pgrep -x clipcoffer >/dev/null 2>&1 || break
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pkill -KILL -x clipcoffer 2>/dev/null || true
+fi
+
+exit 0

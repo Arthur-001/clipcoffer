@@ -21,7 +21,8 @@ use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
 use clipcoffer_platform::hotkeys::{
-    center_window_on_x11_if_origin, stick_windows_to_all_workspaces,
+    activate_and_raise_window_by_title, center_window_on_x11_if_origin,
+    stick_windows_to_all_workspaces,
 };
 use clipcoffer_platform::paste::simulate_paste;
 
@@ -835,7 +836,7 @@ impl MainWindowController {
                 {
                     let c2 = c.clone();
                     let w2 = win_c.clone();
-                    glib::timeout_add_local_once(Duration::from_millis(80), move || {
+                    glib::timeout_add_local_once(Duration::from_millis(140), move || {
                         let on_sym2 = c2.stack.visible_child_name().as_deref() == Some("symbols");
                         if !w2.is_active()
                             && w2.is_visible()
@@ -859,6 +860,7 @@ impl MainWindowController {
     pub fn open_symbols_tab(&self) {
         self.symbols_tab.set_active(true);
         self.window.present();
+        activate_and_raise_window_by_title(self.ctx.session, APP_NAME);
         stick_windows_to_all_workspaces(self.ctx.session);
     }
 
@@ -1062,6 +1064,7 @@ impl MainWindowController {
 
         self.window.present();
         center_window_on_x11_if_origin(self.ctx.session, APP_NAME);
+        activate_and_raise_window_by_title(self.ctx.session, APP_NAME);
         stick_windows_to_all_workspaces(self.ctx.session);
         self.search_entry.grab_focus();
     }

@@ -3,7 +3,7 @@
 **A fast, native, low-RAM Linux clipboard manager, encrypted password/secret vault, text expander, live screen OCR, and color picker — built in Rust + GTK4 + libadwaita.**
 
 🌐 **Website:** [https://arthur-001.github.io/clipcoffer/](https://arthur-001.github.io/clipcoffer/)  
-📦 **Releases:** [Download v1.0.1 for Linux (x86_64 & ARM64)](https://github.com/Arthur-001/clipcoffer/releases/latest)
+📦 **Releases:** [Download v1.0.2 for Linux (x86_64 & ARM64)](https://github.com/Arthur-001/clipcoffer/releases/latest)
 
 ---
 
@@ -40,23 +40,23 @@ Installs `/usr/bin/clipcoffer`, desktop entry (appears in your application menu)
 
 ```bash
 # For x86_64 (64-bit Intel/AMD)
-sudo apt install ./clipcoffer_1.0.1-1_amd64.deb
+sudo apt install ./clipcoffer_1.0.2-1_amd64.deb
 
 # For ARM64 (aarch64)
-sudo apt install ./clipcoffer_1.0.1-1_arm64.deb
+sudo apt install ./clipcoffer_1.0.2-1_arm64.deb
 ```
 
 ### Fedora / RHEL / openSUSE (`.rpm`)
 ```bash
 # For x86_64
-sudo dnf install ./clipcoffer-1.0.1-1.x86_64.rpm
+sudo dnf install ./clipcoffer-1.0.2-1.x86_64.rpm
 
 # For ARM64 (aarch64)
-sudo dnf install ./clipcoffer-1.0.1-1.aarch64.rpm
+sudo dnf install ./clipcoffer-1.0.2-1.aarch64.rpm
 ```
 
 ### Generic Linux / Arch Linux (`.AppImage` or `.tar.gz`)
-- **AppImage (`x86_64` / `aarch64`):** `chmod +x ClipCoffer-1.0.1-*.AppImage && ./ClipCoffer-1.0.1-*.AppImage`
+- **AppImage (`x86_64` / `aarch64`):** `chmod +x ClipCoffer-1.0.2-*.AppImage && ./ClipCoffer-1.0.2-*.AppImage`
 - **Tarball (`x86_64` / `aarch64`):** Extract and run `./install.sh` or copy `clipcoffer` to `/usr/local/bin/`.
 
 ### Optional Runtime Tools

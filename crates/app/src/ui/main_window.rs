@@ -20,7 +20,7 @@ use clipcoffer_core::content::{extract_url_domain, fuzzy_filter_items, parse_col
 use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
-use clipcoffer_platform::hotkeys::present_x11_window_by_title;
+use clipcoffer_platform::hotkeys::{cancel_x11_presentation, present_x11_window_in_area};
 use clipcoffer_platform::paste::simulate_paste;
 
 use crate::state::AppContext;
@@ -643,8 +643,8 @@ impl MainWindowController {
         settings_btn.connect_clicked(move |_| on_open_settings());
 
         {
-            let win = window.clone();
-            close_btn.connect_clicked(move |_| win.set_visible(false));
+            let c = controller.clone();
+            close_btn.connect_clicked(move |_| c.hide_window());
         }
 
         {
@@ -780,7 +780,7 @@ impl MainWindowController {
                         c.close_inline_collection_editor();
                         return glib::Propagation::Stop;
                     }
-                    c.window.set_visible(false);
+                    c.hide_window();
                     return glib::Propagation::Stop;
                 }
                 if c.stack.visible_child_name().as_deref() == Some("history") {
@@ -841,7 +841,7 @@ impl MainWindowController {
                             && !c2.suppress_auto_hide.get()
                             && c2.ctx.settings().clipboard_auto_hide
                         {
-                            w2.set_visible(false);
+                            c2.hide_window();
                         }
                     });
                 }
@@ -1023,6 +1023,7 @@ impl MainWindowController {
     }
 
     pub fn hide_window(&self) {
+        cancel_x11_presentation();
         if self.window.is_visible() {
             self.window.set_visible(false);
         }
@@ -1063,8 +1064,21 @@ impl MainWindowController {
             self.reload_history();
         }
 
+        let monitor_rect = gdk::Display::default()
+            .and_then(|d| d.monitors().item(0))
+            .and_then(|obj| obj.downcast::<gdk::Monitor>().ok())
+            .map(|m| {
+                let g = m.geometry();
+                (g.x(), g.y(), g.width(), g.height())
+            });
+
         self.window.present();
-        present_x11_window_by_title(self.ctx.session, APP_NAME, true);
+        present_x11_window_in_area(
+            self.ctx.session,
+            APP_NAME,
+            settings.center_window,
+            monitor_rect,
+        );
         if self.stack.visible_child_name().as_deref() != Some("symbols") {
             self.search_entry.grab_focus();
         }
@@ -1902,7 +1916,7 @@ impl MainWindowController {
                 }
             }
         }
-        self.window.set_visible(false);
+        self.hide_window();
         if self.ctx.settings().auto_paste {
             let session = self.ctx.session;
             glib::timeout_add_local_once(Duration::from_millis(60), move || {
@@ -1920,7 +1934,7 @@ impl MainWindowController {
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(text);
         }
-        self.window.set_visible(false);
+        self.hide_window();
         if self.ctx.settings().auto_paste {
             let session = self.ctx.session;
             glib::timeout_add_local_once(Duration::from_millis(60), move || {

@@ -192,7 +192,7 @@ fn main() -> anyhow::Result<()> {
                     let app_d = app_c.clone();
                     let ctx_d = ctx_c.clone();
                     let main_after = main_ref.clone();
-                    let delay_ms = if was_visible { 300 } else { 0 };
+                    let delay_ms = if was_visible { 350 } else { 0 };
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(delay_ms),
                         move || {
@@ -233,7 +233,7 @@ fn main() -> anyhow::Result<()> {
                     let app_d = app_c.clone();
                     let ctx_d = ctx_c.clone();
                     let main_after = main_ref.clone();
-                    let delay_ms = if was_visible { 300 } else { 0 };
+                    let delay_ms = if was_visible { 350 } else { 0 };
                     glib::timeout_add_local_once(
                         std::time::Duration::from_millis(delay_ms),
                         move || {
@@ -307,7 +307,7 @@ fn main() -> anyhow::Result<()> {
                                 HotkeyAction::ToggleShelf => {
                                     logging::log_resource_snapshot("hotkey_toggle_shelf");
                                     if !shelf_c.is_any_visible() {
-                                        main_c.window.set_visible(false);
+                                        main_c.hide_window();
                                     }
                                     shelf_c.toggle_visibility();
                                 }
@@ -443,7 +443,7 @@ fn main() -> anyhow::Result<()> {
                 Rc::new(move || {
                     if !shelf.is_any_visible() {
                         if let Some(m) = main_ref.borrow().as_ref() {
-                            m.window.set_visible(false);
+                            m.hide_window();
                         }
                     }
                     shelf.toggle_visibility();
@@ -577,7 +577,7 @@ fn main() -> anyhow::Result<()> {
                             TrayAction::ActivatePrimary => {
                                 if ctx_tray.settings().tray_primary_action == "shelf" {
                                     if !shelf_c.is_any_visible() {
-                                        main_c.window.set_visible(false);
+                                        main_c.hide_window();
                                     }
                                     shelf_c.toggle_visibility();
                                 } else {

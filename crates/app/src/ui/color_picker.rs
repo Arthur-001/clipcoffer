@@ -23,6 +23,9 @@ const COLOR_RESULT_TITLE: &str = "Color Picked";
 const LIVE_OCR_OVERLAY_TITLE: &str = "ClipCoffer Live OCR";
 const OCR_RESULT_TITLE: &str = "ClipCoffer — OCR Text Extractor";
 const OCR_ERROR_TITLE: &str = "OCR Error";
+const SETTINGS_TITLE: &str = "ClipCoffer Settings";
+const PREVIEW_TEXT_TITLE: &str = "ClipCoffer — Preview & Edit";
+const PREVIEW_IMG_TITLE: &str = "ClipCoffer — Image Preview";
 
 thread_local! {
     static COLOR_PICKER_LAUNCH_GEN: Cell<u64> = const { Cell::new(0) };
@@ -71,11 +74,14 @@ pub fn start_screen_color_picker(
             LIVE_OCR_OVERLAY_TITLE,
             OCR_RESULT_TITLE,
             OCR_ERROR_TITLE,
+            SETTINGS_TITLE,
+            PREVIEW_TEXT_TITLE,
+            PREVIEW_IMG_TITLE,
         ],
     );
     if closed_existing {
         let app_c = app.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
             if COLOR_PICKER_LAUNCH_GEN.with(|g| g.get()) == gen {
                 start_screen_color_picker_inner(&app_c, ctx, on_picked);
             }

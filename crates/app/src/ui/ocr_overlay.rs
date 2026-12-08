@@ -24,6 +24,9 @@ const OCR_RESULT_TITLE: &str = "ClipCoffer — OCR Text Extractor";
 const OCR_ERROR_TITLE: &str = "OCR Error";
 const COLOR_PICKER_OVERLAY_TITLE: &str = "ClipCoffer Color Picker";
 const COLOR_RESULT_TITLE: &str = "Color Picked";
+const SETTINGS_TITLE: &str = "ClipCoffer Settings";
+const PREVIEW_TEXT_TITLE: &str = "ClipCoffer — Preview & Edit";
+const PREVIEW_IMG_TITLE: &str = "ClipCoffer — Image Preview";
 
 thread_local! {
     static OCR_LAUNCH_GEN: Cell<u64> = const { Cell::new(0) };
@@ -251,11 +254,14 @@ pub fn start_live_screen_ocr(app: &adw::Application, ctx: AppContext, on_copied:
             OCR_ERROR_TITLE,
             COLOR_PICKER_OVERLAY_TITLE,
             COLOR_RESULT_TITLE,
+            SETTINGS_TITLE,
+            PREVIEW_TEXT_TITLE,
+            PREVIEW_IMG_TITLE,
         ],
     );
     if closed_existing {
         let app_c = app.clone();
-        glib::timeout_add_local_once(std::time::Duration::from_millis(320), move || {
+        glib::timeout_add_local_once(std::time::Duration::from_millis(350), move || {
             if OCR_LAUNCH_GEN.with(|g| g.get()) == gen {
                 start_live_screen_ocr_inner(&app_c, ctx, on_copied);
             }

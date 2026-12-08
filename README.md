@@ -70,7 +70,7 @@ sudo dnf install ./clipcoffer-1.0.0-1.aarch64.rpm
 
 ### Prerequisites (Ubuntu / Debian)
 ```bash
-sudo apt update && sudo apt install -y libgtk-4-dev libadwaita-1-dev pkg-config xclip wl-clipboard
+sudo apt update && sudo apt install -y libgtk-4-dev libadwaita-1-dev libdbus-1-dev pkg-config xclip wl-clipboard
 ```
 
 ### Test & Run

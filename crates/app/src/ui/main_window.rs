@@ -660,14 +660,14 @@ impl MainWindowController {
         {
             let c = controller.clone();
             let focus_ctrl = gtk4::EventControllerFocus::new();
+            let focus_ctrl_c = focus_ctrl.clone();
             focus_ctrl.connect_leave(move |_| {
                 let c2 = c.clone();
+                let fc = focus_ctrl_c.clone();
                 glib::idle_add_local_once(move || {
-                    if c2.collection_edit_bar.is_visible()
-                        && !c2.col_entry.has_focus()
-                        && !c2.col_save_btn.has_focus()
-                    {
+                    if c2.collection_edit_bar.is_visible() && !fc.contains_focus() {
                         c2.collection_edit_bar.set_visible(false);
+                        c2.editing_collection_id.set(None);
                     }
                 });
             });
@@ -1010,7 +1010,10 @@ impl MainWindowController {
                 let cid = col.id;
                 edit_btn.connect_clicked(move |_| {
                     c.collection_popover.popdown();
-                    c.open_inline_collection_editor(Some(cid));
+                    let c2 = c.clone();
+                    glib::idle_add_local_once(move || {
+                        c2.open_inline_collection_editor(Some(cid));
+                    });
                 });
             }
 
@@ -1054,7 +1057,10 @@ impl MainWindowController {
             let c = self.clone();
             new_btn.connect_clicked(move |_| {
                 c.collection_popover.popdown();
-                c.open_inline_collection_editor(None);
+                let c2 = c.clone();
+                glib::idle_add_local_once(move || {
+                    c2.open_inline_collection_editor(None);
+                });
             });
             self.collection_popover_box.append(&new_btn);
         }

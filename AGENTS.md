@@ -21,3 +21,6 @@ These rules are mandatory for all work in this repository.
 - When users install or upgrade to the latest version of ClipCoffer, existing diagnostic log files (`~/.local/share/clipcoffer/logs/clipcoffer.log*` and `.version`) **must be cleaned automatically**:
   - At package install/upgrade time in `packaging/deb/preinst` and the tarball `install.sh` in `.github/workflows/release.yml` (after stopping any running `clipcoffer` instances).
   - At application startup whenever the running version differs from `logs/.version` (`crates/app/src/logging.rs::clean_logs_if_version_changed`), covering AppImage, `.rpm`, and manual installs.
+
+## 5. Verify GitHub Actions & Release Workflows
+- Whenever releasing a new version or triggering any GitHub Action / GitHub workflow (e.g., `CI`, `Release`, `pages-build-deployment`), **always monitor the workflow run(s) until completion** (e.g., via `gh run watch` / `gh run view`) and **verify that all jobs succeed** (and for releases, verify the GitHub Release and expected artifacts are published). Do not treat pushing a commit or tag as complete until the triggered GitHub Actions have been verified as successful.

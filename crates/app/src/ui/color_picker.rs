@@ -13,7 +13,9 @@ use libadwaita::prelude::*;
 
 use clipcoffer_core::content::{format_hex, format_hsl, format_rgb};
 use clipcoffer_core::{ClipboardItemType, NewClipboardItem};
-use clipcoffer_platform::hotkeys::activate_and_raise_window_by_title;
+use clipcoffer_platform::hotkeys::{
+    activate_and_raise_window_by_title, prepare_x11_window_before_present,
+};
 use clipcoffer_platform::screenshot::capture_full_screen;
 
 use crate::state::AppContext;
@@ -370,7 +372,38 @@ fn start_screen_color_picker_inner(
         overlay.add_controller(key_ctrl);
     }
 
-    overlay.present();
+    // Auto-close Color Picker overlay when it loses focus
+    {
+        let ov = overlay.clone();
+        overlay.connect_is_active_notify(move |win| {
+            if !win.is_active() && win.is_visible() {
+                let ov2 = ov.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(140), move || {
+                    if !ov2.is_active() && ov2.is_visible() {
+                        tracing::info!("Color Picker closed on focus loss");
+                        ov2.close();
+                    }
+                });
+            }
+        });
+    }
+
+    gtk4::prelude::WidgetExt::realize(&overlay);
+    if let Some(display) = gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        COLOR_PICKER_TITLE,
+        false,
+        (screen.width as i32, screen.height as i32),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        overlay.present_with_time(ts);
+    } else {
+        overlay.present();
+    }
     activate_and_raise_window_by_title(ctx.session, COLOR_PICKER_TITLE);
 }
 
@@ -474,6 +507,51 @@ fn open_color_result_popup(
 
     surface.append(&root);
     win.set_content(Some(&surface));
-    win.present();
+
+    // Escape closes color result popup
+    {
+        let w = win.clone();
+        let key_ctrl = EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                w.close();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        win.add_controller(key_ctrl);
+    }
+
+    // Auto-close Color Picked popup when it loses focus
+    {
+        let w = win.clone();
+        win.connect_is_active_notify(move |win_ref| {
+            if !win_ref.is_active() && win_ref.is_visible() {
+                let w2 = w.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(140), move || {
+                    if !w2.is_active() && w2.is_visible() {
+                        w2.close();
+                    }
+                });
+            }
+        });
+    }
+
+    gtk4::prelude::WidgetExt::realize(&win);
+    if let Some(display) = gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        COLOR_RESULT_TITLE,
+        false,
+        (340, 210),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        win.present_with_time(ts);
+    } else {
+        win.present();
+    }
     activate_and_raise_window_by_title(ctx.session, COLOR_RESULT_TITLE);
 }

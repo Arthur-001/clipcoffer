@@ -22,8 +22,8 @@ use clipcoffer_core::image_tools::{
 };
 use clipcoffer_core::{app_data_dir, SavedShelf, ShelfItem, ShelfItemKind};
 use clipcoffer_platform::hotkeys::{
-    drop_target_window_info, pin_shelf_cards_on_top, position_shelf_near_cursor,
-    stick_windows_to_all_workspaces,
+    drop_target_window_info, ensure_all_windows_above_and_sticky, pin_shelf_cards_on_top,
+    position_shelf_near_cursor, prepare_x11_window_before_present,
 };
 use clipcoffer_platform::shake::is_shift_held;
 
@@ -1841,8 +1841,25 @@ impl ShelfWindowController {
             self.hub_window.set_visible(false);
         } else {
             self.rebuild_hub();
-            self.hub_window.present();
-            stick_windows_to_all_workspaces(self.ctx.session);
+            if !self.hub_window.is_realized() {
+                gtk4::prelude::WidgetExt::realize(&self.hub_window);
+            }
+            if let Some(display) = gdk::Display::default() {
+                display.sync();
+            }
+            let x11_ts = prepare_x11_window_before_present(
+                self.ctx.session,
+                "ClipCoffer Shelves",
+                false,
+                (380, 440),
+                &[],
+            );
+            if let Some(ts) = x11_ts {
+                self.hub_window.present_with_time(ts);
+            } else {
+                self.hub_window.present();
+            }
+            ensure_all_windows_above_and_sticky(self.ctx.session);
         }
     }
 
@@ -2668,7 +2685,23 @@ impl ShelfCardWindow {
             });
         }
 
-        dlg.present();
+        gtk4::prelude::WidgetExt::realize(&dlg);
+        if let Some(display) = gdk::Display::default() {
+            display.sync();
+        }
+        let x11_ts = prepare_x11_window_before_present(
+            self.ctx.session,
+            "Resize & Convert Shelf Images",
+            false,
+            (380, 260),
+            &[],
+        );
+        if let Some(ts) = x11_ts {
+            dlg.present_with_time(ts);
+        } else {
+            dlg.present();
+        }
+        ensure_all_windows_above_and_sticky(self.ctx.session);
     }
 
     fn handle_dropped_web_url(&self, url_str: String) {

@@ -201,7 +201,7 @@ fn main() -> anyhow::Result<()> {
                                 ctx_d,
                                 Rc::new(move |_| {
                                     if let Some(m) = main_after.borrow().as_ref() {
-                                        m.mark_history_dirty();
+                                        m.refresh_history_in_background();
                                     }
                                 }),
                             );
@@ -242,11 +242,7 @@ fn main() -> anyhow::Result<()> {
                                 ctx_d,
                                 Rc::new(move |_| {
                                     if let Some(m) = main_after.borrow().as_ref() {
-                                        if m.window.is_visible() {
-                                            m.reload_history();
-                                        } else {
-                                            m.mark_history_dirty();
-                                        }
+                                        m.refresh_history_in_background();
                                     }
                                 }),
                             );
@@ -475,11 +471,7 @@ fn main() -> anyhow::Result<()> {
                             continue;
                         }
                         ctx_clip.record_clipboard_item(new_item);
-                        if main_c.window.is_visible() {
-                            main_c.reload_history();
-                        } else {
-                            main_c.mark_history_dirty();
-                        }
+                        main_c.refresh_history_in_background();
                     }
                 });
             }
@@ -595,7 +587,7 @@ fn main() -> anyhow::Result<()> {
                             }
                             TrayAction::ToggleShelf => {
                                 if !shelf_c.is_any_visible() {
-                                    main_c.window.set_visible(false);
+                                    main_c.hide_window();
                                 }
                                 shelf_c.toggle_visibility();
                             }

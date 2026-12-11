@@ -81,6 +81,18 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           DIR="$(cd "$(dirname "$0")" && pwd)"
+          if command -v pkill >/dev/null 2>&1; then
+            pkill -TERM -x clipcoffer 2>/dev/null || true
+            sleep 0.3
+            pkill -KILL -x clipcoffer 2>/dev/null || true
+          fi
+          USER_HOME="${HOME:-}"
+          if [ -n "${SUDO_USER:-}" ]; then
+            USER_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6 || echo "$USER_HOME")"
+          fi
+          if [ -n "$USER_HOME" ] && [ -d "$USER_HOME/.local/share/clipcoffer/logs" ]; then
+            rm -f "$USER_HOME/.local/share/clipcoffer/logs"/clipcoffer.log* "$USER_HOME/.local/share/clipcoffer/logs"/.version 2>/dev/null || true
+          fi
           sudo install -Dm755 "$DIR/clipcoffer" /usr/local/bin/clipcoffer
           sudo install -Dm644 "$DIR/io.github.clipcoffer.ClipCoffer.desktop" /usr/local/share/applications/io.github.clipcoffer.ClipCoffer.desktop
           for sz in 32 64 128 256 512; do

@@ -13,4 +13,12 @@ if command -v pkill >/dev/null 2>&1; then
     pkill -KILL -x clipcoffer 2>/dev/null || true
 fi
 
+# Automatically clean existing ClipCoffer log files on install/upgrade
+for home_dir in /root /home/*; do
+    log_dir="$home_dir/.local/share/clipcoffer/logs"
+    if [ -d "$log_dir" ]; then
+        rm -f "$log_dir"/clipcoffer.log* "$log_dir"/.version 2>/dev/null || true
+    fi
+done
+
 exit 0

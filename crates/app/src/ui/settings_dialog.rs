@@ -19,7 +19,10 @@ use clipcoffer_core::{
     default_ignored_apps, AppSettings, AVAILABLE_SHELF_THEMES, AVAILABLE_THEMES,
 };
 use clipcoffer_platform::autostart::set_autostart;
-use clipcoffer_platform::hotkeys::pin_window_on_top_by_title;
+use clipcoffer_platform::hotkeys::{
+    ensure_all_windows_above_and_sticky, pin_window_on_top_by_title,
+    prepare_x11_window_before_present,
+};
 use clipcoffer_platform::{
     detect_shortcut_conflict, is_valid_global_hotkey, list_system_shortcuts,
 };
@@ -1434,8 +1437,24 @@ pub fn open_settings_dialog(
         gtk4::glib::Propagation::Proceed
     });
 
-    dialog.present();
+    gtk4::prelude::WidgetExt::realize(&dialog);
+    if let Some(display) = gtk4::gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        "ClipCoffer Settings",
+        false,
+        (600, 640),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        dialog.present_with_time(ts);
+    } else {
+        dialog.present();
+    }
     pin_window_on_top_by_title(ctx.session, "ClipCoffer Settings");
+    ensure_all_windows_above_and_sticky(ctx.session);
 }
 
 /// Installs user-local file manager integration scripts/actions (Nautilus, Nemo, Dolphin)

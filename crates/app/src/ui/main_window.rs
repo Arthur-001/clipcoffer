@@ -21,7 +21,7 @@ use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
 use clipcoffer_platform::hotkeys::{
-    prepare_x11_window_before_present, stick_windows_to_all_workspaces,
+    ensure_all_windows_above_and_sticky, prepare_x11_window_before_present,
 };
 use clipcoffer_platform::paste::simulate_paste;
 
@@ -40,6 +40,9 @@ enum HistoryTypeFilter {
     Files,
 }
 
+const INITIAL_HISTORY_BATCH: usize = 40;
+const HISTORY_PAGE_BATCH: usize = 30;
+
 pub const ICON_32_PNG: &[u8] = include_bytes!("../../../../assets/icons/clipcoffer-32.png");
 
 #[derive(Clone)]
@@ -48,6 +51,7 @@ pub struct MainWindowController {
     app: adw::Application,
     search_entry: SearchEntry,
     history_list: ListBox,
+    history_scroll: ScrolledWindow,
     replacements_list: ListBox,
     stack: Stack,
     symbols_tab: ToggleButton,
@@ -67,8 +71,11 @@ pub struct MainWindowController {
     ctx: AppContext,
     revealed_secrets: Rc<RefCell<HashSet<i64>>>,
     current_items: Rc<RefCell<Vec<ClipboardItem>>>,
+    quick_replacements: Rc<RefCell<Vec<ReplacementItem>>>,
+    rendered_history_count: Rc<Cell<usize>>,
     current_replacements: Rc<RefCell<Vec<ReplacementItem>>>,
     image_cache: Rc<RefCell<HashMap<(String, i32), (gdk::Texture, i32, i32)>>>,
+    thumb_tx: tokio::sync::mpsc::UnboundedSender<(String, i32, Vec<u8>, i32, i32)>,
     history_dirty: Rc<Cell<bool>>,
     replacements_dirty: Rc<Cell<bool>>,
     suppress_search_reload: Rc<Cell<bool>>,
@@ -147,7 +154,7 @@ impl MainWindowController {
         let symbols_tab = ToggleButton::with_label("Symbols");
         symbols_tab.set_group(Some(&history_tab));
         symbols_tab.add_css_class("flat");
-        symbols_tab.set_tooltip_text(Some("Emoji & Math Symbols (stays open while picking)"));
+        symbols_tab.set_tooltip_text(Some("Emoji & Math Symbols"));
 
         header.append(&history_tab);
         header.append(&repl_tab);
@@ -316,7 +323,9 @@ impl MainWindowController {
         stack.set_hhomogeneous(false);
         stack.set_vhomogeneous(false);
 
-        // 1) History List
+        // 1) Batched History List (initial 40 rows pre-built while hidden so Frame 1 is
+        //    single-pass synchronous with zero ListView multi-frame layout flash; additional
+        //    items stream smoothly on scroll)
         let history_list = ListBox::new();
         history_list.set_selection_mode(SelectionMode::Single);
         history_list.set_activate_on_single_click(true);
@@ -457,11 +466,15 @@ impl MainWindowController {
         toast_overlay.set_child(Some(&root_box));
         window.set_content(Some(&toast_overlay));
 
+        let (thumb_tx, mut thumb_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, i32, Vec<u8>, i32, i32)>();
+
         let controller = Self {
             window: window.clone(),
             app: app.clone(),
             search_entry: search_entry.clone(),
             history_list: history_list.clone(),
+            history_scroll: history_scroll.clone(),
             replacements_list: replacements_list.clone(),
             stack: stack.clone(),
             symbols_tab: symbols_tab.clone(),
@@ -481,8 +494,11 @@ impl MainWindowController {
             ctx: ctx.clone(),
             revealed_secrets: Rc::new(RefCell::new(HashSet::new())),
             current_items: Rc::new(RefCell::new(Vec::new())),
+            quick_replacements: Rc::new(RefCell::new(Vec::new())),
+            rendered_history_count: Rc::new(Cell::new(0)),
             current_replacements: Rc::new(RefCell::new(Vec::new())),
             image_cache: Rc::new(RefCell::new(HashMap::new())),
+            thumb_tx,
             history_dirty: Rc::new(Cell::new(true)),
             replacements_dirty: Rc::new(Cell::new(true)),
             suppress_search_reload: Rc::new(Cell::new(false)),
@@ -495,6 +511,38 @@ impl MainWindowController {
             selected_ids: Rc::new(RefCell::new(Vec::new())),
             paste_stack: Rc::new(RefCell::new(Vec::new())),
         };
+
+        // Receive pre-decoded image thumbnails produced on background threads without blocking UI
+        {
+            let cache_c = controller.image_cache.clone();
+            glib::MainContext::default().spawn_local(async move {
+                while let Some((id, target_h, rgba, w, h)) = thumb_rx.recv().await {
+                    let stride = (w as usize) * 4;
+                    let gbytes = glib::Bytes::from_owned(rgba);
+                    let mem = gdk::MemoryTexture::new(
+                        w,
+                        h,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &gbytes,
+                        stride,
+                    );
+                    cache_c
+                        .borrow_mut()
+                        .insert((id, target_h), (mem.upcast::<gdk::Texture>(), w, h));
+                }
+            });
+        }
+
+        // Load additional history rows smoothly as the user scrolls toward the bottom
+        {
+            let c_scroll = controller.clone();
+            history_scroll.vadjustment().connect_value_changed(move |adj| {
+                let upper = adj.upper();
+                if upper > 0.0 && adj.value() + adj.page_size() >= upper - 240.0 {
+                    c_scroll.load_more_history_rows();
+                }
+            });
+        }
 
         // 3) Persistent (Non-Closing) Emoji & Math Symbols Panel (built lazily on first visit
         //    so startup and Clipboard History opens don't lay out 1,800+ hidden emoji buttons)
@@ -708,16 +756,22 @@ impl MainWindowController {
             });
         }
 
-        // Clicking a history row copies & pastes it
+        // Clicking/activating a history row copies & pastes it
         {
             let c = controller.clone();
             history_list.connect_row_activated(move |_, row| {
                 let idx = row.index();
-                if idx >= 0 {
-                    let item = c.current_items.borrow().get(idx as usize).cloned();
-                    if let Some(item) = item {
-                        c.select_and_paste_clipboard_item(&item);
+                if idx < 0 {
+                    return;
+                }
+                let idx = idx as usize;
+                let quick_len = c.quick_replacements.borrow().len();
+                if idx < quick_len {
+                    if let Some(repl) = c.quick_replacements.borrow().get(idx).cloned() {
+                        c.paste_text_and_hide(&repl.content);
                     }
+                } else if let Some(item) = c.current_items.borrow().get(idx - quick_len).cloned() {
+                    c.select_and_paste_clipboard_item(&item);
                 }
             });
         }
@@ -810,9 +864,9 @@ impl MainWindowController {
                 }
                 if c.stack.visible_child_name().as_deref() == Some("history") {
                     if key == gdk::Key::Down && c.search_entry.has_focus() {
-                        if let Some(row) = c.history_list.row_at_index(0) {
-                            c.history_list.select_row(Some(&row));
-                            row.grab_focus();
+                        if let Some(first_row) = c.history_list.row_at_index(0) {
+                            c.history_list.select_row(Some(&first_row));
+                            first_row.grab_focus();
                             return glib::Propagation::Stop;
                         }
                     }
@@ -844,25 +898,21 @@ impl MainWindowController {
         }
         window.add_controller(key_ctrl);
 
-        // Auto-hide when the clipboard window loses focus (NEVER auto-hide while Symbols tab is open).
+        // Auto-hide when the clipboard window loses focus across ALL tabs (History, Replacements, Symbols).
         {
             let c = controller.clone();
             let win_c = window.clone();
             window.connect_is_active_notify(move |win| {
-                let on_symbols = c.stack.visible_child_name().as_deref() == Some("symbols");
                 if !win.is_active()
                     && win.is_visible()
-                    && !on_symbols
                     && !c.suppress_auto_hide.get()
                     && c.ctx.settings().clipboard_auto_hide
                 {
                     let c2 = c.clone();
                     let w2 = win_c.clone();
                     glib::timeout_add_local_once(Duration::from_millis(140), move || {
-                        let on_sym2 = c2.stack.visible_child_name().as_deref() == Some("symbols");
                         if !w2.is_active()
                             && w2.is_visible()
-                            && !on_sym2
                             && !c2.suppress_auto_hide.get()
                             && c2.ctx.settings().clipboard_auto_hide
                         {
@@ -874,8 +924,8 @@ impl MainWindowController {
         }
 
         controller.reload_collections();
-        controller.reload_history();
-        controller.reload_replacements();
+        controller.refresh_history_in_background();
+        // Replacements and Symbols tabs load lazily on first visit to minimize startup CPU/RAM
         controller
     }
 
@@ -1050,7 +1100,19 @@ impl MainWindowController {
     pub fn hide_window(&self) {
         if self.window.is_visible() {
             self.window.set_visible(false);
+            if let Some(display) = gdk::Display::default() {
+                display.sync();
+            }
         }
+        // Reset search & scroll while hidden so the next open requires zero layout mutation on map
+        if !self.search_entry.text().is_empty() {
+            self.suppress_search_reload.set(true);
+            self.search_entry.set_text("");
+            self.replacements_dirty.set(true);
+            self.refresh_history_in_background();
+        }
+        self.history_list.unselect_all();
+        self.history_scroll.vadjustment().set_value(0.0);
     }
 
     pub fn toggle_visibility(&self) {
@@ -1059,10 +1121,6 @@ impl MainWindowController {
         } else {
             self.show_and_focus();
         }
-    }
-
-    pub fn mark_history_dirty(&self) {
-        self.history_dirty.set(true);
     }
 
     pub fn show_and_focus(&self) {
@@ -1088,36 +1146,39 @@ impl MainWindowController {
             self.reload_history();
         }
 
+        if !self.window.is_realized() {
+            gtk4::prelude::WidgetExt::realize(&self.window);
+        }
+
         if self.stack.visible_child_name().as_deref() != Some("symbols") {
             self.search_entry.grab_focus();
         }
 
-        if settings.center_window {
-            if !self.window.is_realized() {
-                gtk4::prelude::WidgetExt::realize(&self.window);
-            }
-
-            let mut monitors: Vec<(i32, i32, i32, i32)> = Vec::new();
-            if let Some(display) = gdk::Display::default() {
-                let list = display.monitors();
-                for i in 0..list.n_items() {
-                    if let Some(m) = list.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()) {
-                        let g = m.geometry();
-                        monitors.push((g.x(), g.y(), g.width(), g.height()));
-                    }
+        let mut monitors: Vec<(i32, i32, i32, i32)> = Vec::new();
+        if let Some(display) = gdk::Display::default() {
+            display.sync();
+            let list = display.monitors();
+            for i in 0..list.n_items() {
+                if let Some(m) = list.item(i).and_then(|o| o.downcast::<gdk::Monitor>().ok()) {
+                    let g = m.geometry();
+                    monitors.push((g.x(), g.y(), g.width(), g.height()));
                 }
             }
-
-            prepare_x11_window_before_present(
-                self.ctx.session,
-                APP_NAME,
-                true,
-                target_size,
-                &monitors,
-            );
         }
-        self.window.present();
-        stick_windows_to_all_workspaces(self.ctx.session);
+
+        let x11_ts = prepare_x11_window_before_present(
+            self.ctx.session,
+            APP_NAME,
+            settings.center_window,
+            target_size,
+            &monitors,
+        );
+        if let Some(ts) = x11_ts {
+            self.window.present_with_time(ts);
+        } else {
+            self.window.present();
+        }
+        ensure_all_windows_above_and_sticky(self.ctx.session);
     }
 
     pub fn show_toast(&self, msg: &str) {
@@ -1126,10 +1187,21 @@ impl MainWindowController {
     }
 
     pub fn reload_history(&self) {
+        self.refresh_history_in_background();
+    }
+
+    /// Rebuilds the initial visible batch (`INITIAL_HISTORY_BATCH` rows) into `history_list`
+    /// while hidden (or live when visible) so opening the window performs a single synchronous
+    /// GTK4 layout/paint pass with zero multi-frame ListView relayout flash. Remaining items
+    /// beyond the initial batch are appended automatically on scroll and have their thumbnails
+    /// pre-decoded on a background thread.
+    pub fn refresh_history_in_background(&self) {
         self.history_dirty.set(false);
         while let Some(child) = self.history_list.first_child() {
             self.history_list.remove(&child);
         }
+        self.quick_replacements.borrow_mut().clear();
+        self.rendered_history_count.set(0);
 
         let query = self.search_entry.text().to_string();
         let all_items = self
@@ -1166,6 +1238,7 @@ impl MainWindowController {
         *self.current_items.borrow_mut() = items.clone();
 
         // Also show matching replacement shortcuts at the top when searching
+        let mut quick_count = 0usize;
         if !query.trim().is_empty() {
             let q = query.trim().to_ascii_lowercase();
             let matching_repls: Vec<ReplacementItem> = self
@@ -1179,34 +1252,51 @@ impl MainWindowController {
                 .filter(|r| r.shortcut.to_ascii_lowercase().contains(&q))
                 .collect();
 
-            for repl in matching_repls {
-                let row = self.build_replacement_quick_row(&repl);
+            for repl in &matching_repls {
+                let row = ListBoxRow::builder()
+                    .child(&self.build_replacement_quick_card(repl))
+                    .build();
                 self.history_list.append(&row);
             }
+            quick_count = matching_repls.len();
+            *self.quick_replacements.borrow_mut() = matching_repls;
         }
 
         if items.is_empty() {
-            let empty = Label::new(Some(if query.trim().is_empty() {
-                "Clipboard history is empty — copy anything to start!"
-            } else {
-                "No matching clipboard items"
-            }));
-            empty.add_css_class("cc-meta");
-            empty.set_margin_top(48);
-            empty.set_margin_bottom(48);
-            let row = ListBoxRow::builder()
-                .selectable(false)
-                .activatable(false)
-                .child(&empty)
-                .build();
-            self.history_list.append(&row);
-            return;
+            if quick_count == 0 {
+                let msg = if query.trim().is_empty() {
+                    "Clipboard history is empty — copy anything to start!"
+                } else {
+                    "No matching clipboard items"
+                };
+                let empty = Label::new(Some(msg));
+                empty.add_css_class("cc-meta");
+                empty.set_margin_top(48);
+                empty.set_margin_bottom(48);
+                let row = ListBoxRow::builder()
+                    .selectable(false)
+                    .activatable(false)
+                    .child(&empty)
+                    .build();
+                self.history_list.append(&row);
+            }
+        } else {
+            let initial_count = items.len().min(INITIAL_HISTORY_BATCH);
+            for (idx, item) in items.iter().take(initial_count).enumerate() {
+                let row = ListBoxRow::builder()
+                    .child(&self.build_history_card(item, idx))
+                    .build();
+                self.history_list.append(&row);
+            }
+            self.rendered_history_count.set(initial_count);
+
+            if items.len() > initial_count {
+                self.prewarm_thumbnails_in_background(&items[initial_count..]);
+            }
         }
 
-        for (idx, item) in items.iter().enumerate() {
-            let row = self.build_history_row(item, idx);
-            self.history_list.append(&row);
-        }
+        self.history_list.unselect_all();
+        self.history_scroll.vadjustment().set_value(0.0);
 
         // Prune cached image textures for deleted/expired items when showing unfiltered history
         if query.trim().is_empty() {
@@ -1217,7 +1307,63 @@ impl MainWindowController {
         }
     }
 
-    fn build_replacement_quick_row(&self, repl: &ReplacementItem) -> ListBoxRow {
+    fn load_more_history_rows(&self) {
+        let already = self.rendered_history_count.get();
+        let batch: Vec<(usize, ClipboardItem)> = {
+            let items = self.current_items.borrow();
+            if already >= items.len() {
+                return;
+            }
+            let end = (already + HISTORY_PAGE_BATCH).min(items.len());
+            items[already..end]
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(offset, item)| (already + offset, item))
+                .collect()
+        };
+        let added = batch.len();
+        for (idx, item) in &batch {
+            let row = ListBoxRow::builder()
+                .child(&self.build_history_card(item, *idx))
+                .build();
+            self.history_list.append(&row);
+        }
+        self.rendered_history_count.set(already + added);
+    }
+
+    fn prewarm_thumbnails_in_background(&self, items: &[ClipboardItem]) {
+        let target_h = self.ctx.settings().clipboard_image_size.clamp(40, 200);
+        let cache = self.image_cache.borrow();
+        let pending: Vec<(String, Vec<u8>)> = items
+            .iter()
+            .filter(|i| i.item_type == ClipboardItemType::Image)
+            .take(24)
+            .filter(|i| !cache.contains_key(&(i.id.clone(), target_h)))
+            .filter_map(|i| {
+                i.image_bytes
+                    .as_ref()
+                    .map(|b| (i.id.clone(), b.clone()))
+            })
+            .collect();
+        drop(cache);
+
+        if pending.is_empty() {
+            return;
+        }
+        let tx = self.thumb_tx.clone();
+        std::thread::spawn(move || {
+            for (id, bytes) in pending {
+                if let Some((rgba, w, h)) = decode_thumbnail_rgba(&bytes, target_h) {
+                    if tx.send((id, target_h, rgba, w, h)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn build_replacement_quick_card(&self, repl: &ReplacementItem) -> GtkBox {
         let card = GtkBox::new(Orientation::Horizontal, 8);
         card.add_css_class("cc-card");
 
@@ -1246,10 +1392,10 @@ impl MainWindowController {
         });
         card.append(&copy_btn);
 
-        ListBoxRow::builder().child(&card).build()
+        card
     }
 
-    fn build_history_row(&self, item: &ClipboardItem, row_idx: usize) -> ListBoxRow {
+    fn build_history_card(&self, item: &ClipboardItem, row_idx: usize) -> GtkBox {
         let card = GtkBox::new(Orientation::Horizontal, 10);
         card.add_css_class("cc-card");
         if item.is_pinned {
@@ -1553,7 +1699,7 @@ impl MainWindowController {
             card.add_controller(drop_target);
         }
 
-        ListBoxRow::builder().child(&card).build()
+        card
     }
 
     fn reorder_pinned(&self, dragged_id: &str, target_id: &str) {
@@ -1846,7 +1992,23 @@ impl MainWindowController {
             });
         }
 
-        dlg.present();
+        gtk4::prelude::WidgetExt::realize(&dlg);
+        if let Some(display) = gdk::Display::default() {
+            display.sync();
+        }
+        let x11_ts = prepare_x11_window_before_present(
+            self.ctx.session,
+            "Edit Shortcut Replacement",
+            false,
+            (420, 300),
+            &[],
+        );
+        if let Some(ts) = x11_ts {
+            dlg.present_with_time(ts);
+        } else {
+            dlg.present();
+        }
+        ensure_all_windows_above_and_sticky(self.ctx.session);
     }
 
     fn activate_first_match(&self) {
@@ -2141,26 +2303,33 @@ impl MainWindowController {
     }
 }
 
-fn build_cached_thumbnail(bytes: &[u8], target_h: i32) -> Option<(gdk::Texture, i32, i32)> {
+fn decode_thumbnail_rgba(bytes: &[u8], target_h: i32) -> Option<(Vec<u8>, i32, i32)> {
     let max_h = target_h.clamp(40, 200) as u32;
     let max_w = (max_h * 3).max(240);
-    if let Ok(img) = image::load_from_memory(bytes) {
-        let thumb = if img.height() > max_h || img.width() > max_w {
-            img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
-        let rgba = thumb.to_rgba8();
-        let w = rgba.width().max(1) as i32;
-        let h = rgba.height().max(1) as i32;
+    let img = image::load_from_memory(bytes).ok()?;
+    let thumb = if img.height() > max_h || img.width() > max_w {
+        img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = thumb.to_rgba8();
+    let w = rgba.width().max(1) as i32;
+    let h = rgba.height().max(1) as i32;
+    Some((rgba.into_raw(), w, h))
+}
+
+fn build_cached_thumbnail(bytes: &[u8], target_h: i32) -> Option<(gdk::Texture, i32, i32)> {
+    if let Some((rgba, w, h)) = decode_thumbnail_rgba(bytes, target_h) {
         let stride = (w as usize) * 4;
-        let gbytes = glib::Bytes::from_owned(rgba.into_raw());
+        let gbytes = glib::Bytes::from_owned(rgba);
         let mem = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &gbytes, stride);
         return Some((mem.upcast::<gdk::Texture>(), w, h));
     }
+    let max_h = target_h.clamp(40, 200);
+    let max_w = (max_h * 3).max(240);
     let tex = gdk::Texture::from_bytes(&glib::Bytes::from(bytes)).ok()?;
-    let tw = tex.width().clamp(40, max_w as i32);
-    let th = tex.height().clamp(40, max_h as i32);
+    let tw = tex.width().clamp(40, max_w);
+    let th = tex.height().clamp(40, max_h);
     Some((tex, tw, th))
 }
 

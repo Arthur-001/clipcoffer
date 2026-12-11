@@ -16,6 +16,9 @@ use clipcoffer_core::image_tools::{
     process_image_bytes, ImageOutputFormat, ImageProcessOptions,
 };
 use clipcoffer_core::{ClipboardItem, ClipboardItemType};
+use clipcoffer_platform::hotkeys::{
+    ensure_all_windows_above_and_sticky, prepare_x11_window_before_present,
+};
 
 use crate::state::AppContext;
 use crate::ui::ocr_overlay::open_ocr_result_dialog;
@@ -268,7 +271,23 @@ fn open_text_preview(
     }
     attach_preview_window_behavior(&win, suppress_focus_close, on_closed);
 
-    win.present();
+    gtk4::prelude::WidgetExt::realize(&win);
+    if let Some(display) = gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        "ClipCoffer — Preview & Edit",
+        false,
+        (640, 480),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        win.present_with_time(ts);
+    } else {
+        win.present();
+    }
+    ensure_all_windows_above_and_sticky(ctx.session);
 }
 
 fn open_image_lightbox(
@@ -596,7 +615,23 @@ fn open_image_lightbox(
 
     attach_preview_window_behavior(&win, suppress_focus_close, on_closed);
 
-    win.present();
+    gtk4::prelude::WidgetExt::realize(&win);
+    if let Some(display) = gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        "ClipCoffer — Image Preview",
+        false,
+        (740, 580),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        win.present_with_time(ts);
+    } else {
+        win.present();
+    }
+    ensure_all_windows_above_and_sticky(ctx.session);
 }
 
 fn text_stats(text: &str) -> String {

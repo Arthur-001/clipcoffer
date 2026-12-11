@@ -10,8 +10,9 @@ pub mod tray;
 
 pub use clipboard::{ClipboardFilterConfig, SelfWriteGuard};
 pub use hotkeys::{
-    detect_shortcut_conflict, is_valid_global_hotkey, list_system_shortcuts,
-    prepare_x11_window_before_present, HotkeyAction, HotkeyBindings, HotkeyHandle, ParsedShortcut,
+    detect_shortcut_conflict, ensure_all_windows_above_and_sticky, is_valid_global_hotkey,
+    list_system_shortcuts, prepare_x11_window_before_present, HotkeyAction, HotkeyBindings,
+    HotkeyHandle, ParsedShortcut,
 };
 pub use session::SessionType;
 pub use tray::TrayAction;

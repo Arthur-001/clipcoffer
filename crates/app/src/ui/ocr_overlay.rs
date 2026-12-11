@@ -13,7 +13,10 @@ use libadwaita as adw;
 use libadwaita::prelude::*;
 
 use clipcoffer_core::ocr::{list_installed_languages, run_ocr_on_image_bytes, OCR_LANGUAGES};
-use clipcoffer_platform::hotkeys::activate_and_raise_window_by_title;
+use clipcoffer_platform::hotkeys::{
+    activate_and_raise_window_by_title, ensure_all_windows_above_and_sticky,
+    prepare_x11_window_before_present,
+};
 use clipcoffer_platform::paste::simulate_paste;
 use clipcoffer_platform::screenshot::{capture_full_screen, CapturedScreen};
 
@@ -133,7 +136,7 @@ fn build_ocr_lang_selector(
     ctx: AppContext,
     installed: Vec<String>,
     initial_selected: Vec<String>,
-) -> (MenuButton, Rc<RefCell<Vec<String>>>) {
+) -> (MenuButton, Popover, Rc<RefCell<Vec<String>>>) {
     let selected_langs: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(initial_selected.clone()));
     let lang_menu_btn = MenuButton::builder()
         .label(&format_lang_button_label(&initial_selected, &installed))
@@ -234,7 +237,7 @@ fn build_ocr_lang_selector(
         .build();
     lang_popover.set_child(Some(&lang_scroll));
     lang_menu_btn.set_popover(Some(&lang_popover));
-    (lang_menu_btn, selected_langs)
+    (lang_menu_btn, lang_popover, selected_langs)
 }
 
 /// Launches the fullscreen Live Screen Region OCR overlay.
@@ -282,7 +285,7 @@ fn start_live_screen_ocr_inner(
         Ok(s) => Rc::new(s),
         Err(err) => {
             tracing::error!("Screen capture failed for Live OCR: {err}");
-            show_ocr_error_dialog(app, &format!("Screen capture failed: {err}"));
+            show_ocr_error_dialog(app, ctx.session, &format!("Screen capture failed: {err}"));
             return;
         }
     };
@@ -367,7 +370,7 @@ fn start_live_screen_ocr_inner(
     // Compact top-middle bar for selecting OCR language(s) before dragging a region
     let installed_langs = list_installed_languages();
     let initial_ocr_langs = resolve_initial_ocr_langs(&ctx, &installed_langs);
-    let (overlay_lang_btn, _) =
+    let (overlay_lang_btn, overlay_lang_popover, _) =
         build_ocr_lang_selector(ctx.clone(), installed_langs, initial_ocr_langs);
     overlay_lang_btn.add_css_class("cc-ocr-lang-btn");
     overlay_lang_btn.set_tooltip_text(Some("Select OCR detection language(s)"));
@@ -463,7 +466,7 @@ fn start_live_screen_ocr_inner(
                 }
                 Err(err) => {
                     tracing::error!("Failed to crop OCR screen region: {err}");
-                    show_ocr_error_dialog(&app_c, &format!("Crop failed: {err}"));
+                    show_ocr_error_dialog(&app_c, ctx_c.session, &format!("Crop failed: {err}"));
                 }
             }
         });
@@ -485,7 +488,40 @@ fn start_live_screen_ocr_inner(
         overlay.add_controller(key_ctrl);
     }
 
-    overlay.present();
+    // Auto-close Live OCR overlay when it loses focus (unless user is picking a language in its popover)
+    {
+        let ov = overlay.clone();
+        let pop = overlay_lang_popover.clone();
+        overlay.connect_is_active_notify(move |win| {
+            if !win.is_active() && win.is_visible() {
+                let ov2 = ov.clone();
+                let pop2 = pop.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(140), move || {
+                    if !ov2.is_active() && ov2.is_visible() && !pop2.is_visible() {
+                        tracing::info!("Live Screen OCR closed on focus loss");
+                        ov2.close();
+                    }
+                });
+            }
+        });
+    }
+
+    gtk4::prelude::WidgetExt::realize(&overlay);
+    if let Some(display) = gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        LIVE_OCR_TITLE,
+        false,
+        (screen.width as i32, screen.height as i32),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        overlay.present_with_time(ts);
+    } else {
+        overlay.present();
+    }
     activate_and_raise_window_by_title(ctx.session, LIVE_OCR_TITLE);
 }
 
@@ -531,7 +567,7 @@ pub fn open_ocr_result_dialog(
     let initial_selected = resolve_initial_ocr_langs(&ctx, &installed);
     let initial_langs = initial_selected.clone();
 
-    let (lang_menu_btn, selected_langs) =
+    let (lang_menu_btn, lang_popover, selected_langs) =
         build_ocr_lang_selector(ctx.clone(), installed, initial_selected.clone());
     top_bar.append(&lang_menu_btn);
 
@@ -767,11 +803,47 @@ pub fn open_ocr_result_dialog(
         win.add_controller(key_ctrl);
     }
 
-    win.present();
+    // Auto-close OCR Result window when it loses focus (unless language popover is open)
+    {
+        let w = win.clone();
+        let pop = lang_popover.clone();
+        win.connect_is_active_notify(move |win_ref| {
+            if !win_ref.is_active() && win_ref.is_visible() {
+                let w2 = w.clone();
+                let pop2 = pop.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(140), move || {
+                    if !w2.is_active() && w2.is_visible() && !pop2.is_visible() {
+                        w2.close();
+                    }
+                });
+            }
+        });
+    }
+
+    gtk4::prelude::WidgetExt::realize(&win);
+    if let Some(display) = gdk::Display::default() {
+        display.sync();
+    }
+    let x11_ts = prepare_x11_window_before_present(
+        ctx.session,
+        OCR_RESULT_TITLE,
+        false,
+        (520, 380),
+        &[],
+    );
+    if let Some(ts) = x11_ts {
+        win.present_with_time(ts);
+    } else {
+        win.present();
+    }
     activate_and_raise_window_by_title(ctx.session, OCR_RESULT_TITLE);
 }
 
-fn show_ocr_error_dialog(app: &adw::Application, message: &str) {
+fn show_ocr_error_dialog(
+    app: &adw::Application,
+    session: clipcoffer_platform::SessionType,
+    message: &str,
+) {
     let dialog = adw::AlertDialog::new(Some("OCR Unavailable"), Some(message));
     dialog.add_response("ok", "OK");
     if let Some(win) = app.active_window() {
@@ -779,11 +851,22 @@ fn show_ocr_error_dialog(app: &adw::Application, message: &str) {
     } else {
         let tmp = adw::ApplicationWindow::builder()
             .application(app)
-            .title("OCR Error")
+            .title(OCR_ERROR_TITLE)
             .default_width(360)
             .default_height(140)
             .build();
-        tmp.present();
+        gtk4::prelude::WidgetExt::realize(&tmp);
+        if let Some(display) = gdk::Display::default() {
+            display.sync();
+        }
+        let x11_ts =
+            prepare_x11_window_before_present(session, OCR_ERROR_TITLE, false, (360, 140), &[]);
+        if let Some(ts) = x11_ts {
+            tmp.present_with_time(ts);
+        } else {
+            tmp.present();
+        }
+        ensure_all_windows_above_and_sticky(session);
         dialog.present(Some(&tmp));
     }
 }

@@ -6,8 +6,8 @@ use std::sync::{
 use tokio::sync::mpsc;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask, GrabMode,
-    ModMask, StackMode,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, GrabMode, ModMask, PropMode, StackMode, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
@@ -366,24 +366,70 @@ fn grab_shortcut_variants(
     Ok(())
 }
 
+fn get_x11_server_time(conn: &impl Connection, root: u32) -> Option<u32> {
+    let win = conn.generate_id().ok()?;
+    let prop_atom = conn
+        .intern_atom(false, b"_CLIPCOFFER_TIMESTAMP_PROP")
+        .ok()?
+        .reply()
+        .ok()?
+        .atom;
+    conn.create_window(
+        0,
+        win,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )
+    .ok()?;
+    conn.change_property8(PropMode::APPEND, win, prop_atom, AtomEnum::STRING, &[])
+        .ok()?;
+    conn.sync().ok()?;
+
+    let mut ts = None;
+    while let Ok(Some(event)) = conn.poll_for_event() {
+        if let Event::PropertyNotify(ev) = event {
+            if ev.window == win && ev.time != 0 {
+                ts = Some(ev.time);
+                break;
+            }
+        }
+    }
+    let _ = conn.destroy_window(win);
+    let _ = conn.flush();
+    ts
+}
+
 /// Prepares an already-realized (withdrawn/unmapped) X11 top-level window BEFORE GTK calls
 /// `present()` / `XMapWindow`:
 /// - Sets `_NET_WM_DESKTOP = 0xFFFFFFFF` directly as an X11 property so the window maps sticky
-///   across workspaces on its very first frame without any post-map WM message.
+///   across all workspaces on Frame 1 without any post-map WM message.
+/// - Sets `_NET_WM_STATE_ABOVE` directly in `_NET_WM_STATE` (preserving existing atoms such as
+///   `_NET_WM_STATE_FULLSCREEN`) so the window maps always-on-top on Frame 1.
 /// - When `center_window` is true, positions the window at the center of the active monitor
-///   (containing the mouse pointer) and sets `PPosition` in `WM_NORMAL_HINTS` BEFORE mapping,
-///   eliminating post-map jumps and double-blink re-compositing on GNOME/Mutter.
+///   (containing the mouse pointer) and sets `USPosition | PPosition` in `WM_NORMAL_HINTS`
+///   BEFORE mapping, eliminating post-map jumps and double-flash re-compositing on GNOME/Mutter.
+/// - Returns the current X11 server timestamp so callers can invoke `window.present_with_time(ts)`
+///   and map the window immediately active/focused without a `:backdrop` flash.
 pub fn prepare_x11_window_before_present(
     session: SessionType,
     title: &str,
     center_window: bool,
     fallback_size: (i32, i32),
     monitors: &[(i32, i32, i32, i32)],
-) {
+) -> Option<u32> {
     if session != SessionType::X11 {
-        return;
+        return None;
     }
-    let _ = prepare_x11_window_before_present_inner(title, center_window, fallback_size, monitors);
+    prepare_x11_window_before_present_inner(title, center_window, fallback_size, monitors)
+        .ok()
+        .flatten()
 }
 
 fn prepare_x11_window_before_present_inner(
@@ -391,30 +437,34 @@ fn prepare_x11_window_before_present_inner(
     center_window: bool,
     fallback_size: (i32, i32),
     monitors: &[(i32, i32, i32, i32)],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<u32>> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let screen = &conn.setup().roots[screen_num];
     let root = screen.root;
     let sw = screen.width_in_pixels as i32;
     let sh = screen.height_in_pixels as i32;
 
+    let client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
     let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
     let wm_name_atom = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
     let utf8_atom = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let desktop_atom = conn.intern_atom(false, b"_NET_WM_DESKTOP")?.reply()?.atom;
+    let state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    let above_atom = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?.reply()?.atom;
 
     let my_pid = std::process::id();
     let tree = conn.query_tree(root)?.reply()?;
 
-    let mut target_win = None;
-    for &win in tree.children.iter().rev() {
-        let Ok(pid_reply) = conn
-            .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)?
-            .reply()
+    let matches_target = |win: u32| -> bool {
+        let Some(pid_reply) = conn
+            .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
         else {
-            continue;
+            return false;
         };
         if pid_reply.value32().and_then(|mut v| v.next()) != Some(my_pid) {
-            continue;
+            return false;
         }
         let title = conn
             .get_property(false, win, wm_name_atom, utf8_atom, 0, 128)
@@ -429,15 +479,59 @@ fn prepare_x11_window_before_present_inner(
                     .map(|r| String::from_utf8_lossy(&r.value).into_owned())
             })
             .unwrap_or_default();
-        if title == target_title {
-            target_win = Some(win);
-            break;
+        title == target_title
+    };
+
+    let mut target_win = tree
+        .children
+        .iter()
+        .rev()
+        .copied()
+        .find(|&win| matches_target(win));
+
+    if target_win.is_none() {
+        if let Ok(prop) = conn
+            .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)?
+            .reply()
+        {
+            if let Some(windows) = prop.value32() {
+                target_win = windows.into_iter().find(|&win| matches_target(win));
+            }
         }
     }
 
+    let server_time = get_x11_server_time(&conn, root);
+
     let Some(win) = target_win else {
-        return Ok(());
+        return Ok(server_time);
     };
+
+    // Pin to all workspaces BEFORE map so Mutter maps sticky on Frame 1
+    let _ = conn.change_property32(
+        PropMode::REPLACE,
+        win,
+        desktop_atom,
+        AtomEnum::CARDINAL,
+        &[0xFFFF_FFFF],
+    );
+
+    // Ensure _NET_WM_STATE_ABOVE is present BEFORE map (preserving any existing atoms like FULLSCREEN)
+    let mut states: Vec<u32> = conn
+        .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 32)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .and_then(|r| r.value32().map(|it| it.collect()))
+        .unwrap_or_default();
+    if !states.contains(&above_atom) {
+        states.push(above_atom);
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            state_atom,
+            AtomEnum::ATOM,
+            &states,
+        );
+    }
 
     if center_window {
         // Choose the monitor currently containing the mouse pointer (multi-monitor friendly)
@@ -466,30 +560,54 @@ fn prepare_x11_window_before_present_inner(
         let cx = area_x + ((area_w - win_w) / 2).max(0);
         let cy = area_y + ((area_h - win_h) / 2).max(0);
 
-        let already_centered = geom.as_ref().is_some_and(|g| {
-            (g.x as i32 - cx).abs() <= 24 && (g.y as i32 - cy).abs() <= 24
-        });
-        if !already_centered {
-            let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(cx).y(cy));
-            conn.sync()?;
+        // Set USPosition | PPosition in WM_NORMAL_HINTS so Mutter honors initial (cx, cy) on MapRequest
+        let mut hints: Vec<u32> = conn
+            .get_property(false, win, AtomEnum::WM_NORMAL_HINTS, AtomEnum::WM_SIZE_HINTS, 0, 18)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|it| it.collect()))
+            .unwrap_or_default();
+        if hints.len() < 18 {
+            hints.resize(18, 0);
         }
+        hints[0] |= 1 | 4; // USPosition (1) | PPosition (4)
+        hints[1] = cx as u32;
+        hints[2] = cy as u32;
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win,
+            AtomEnum::WM_NORMAL_HINTS,
+            AtomEnum::WM_SIZE_HINTS,
+            &hints,
+        );
+
+        let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(cx).y(cy));
     }
 
-    Ok(())
+    conn.sync()?;
+    Ok(server_time)
 }
 
-/// Pins all mapped X11 windows belonging to the current ClipCoffer PID to all workspaces
-/// (`_NET_WM_DESKTOP = 0xFFFFFFFF`) so hotkeys open ClipCoffer on whichever workspace is active.
-pub fn stick_windows_to_all_workspaces(session: SessionType) {
+/// Ensures all mapped X11 windows belonging to ClipCoffer are sticky across all workspaces
+/// (`_NET_WM_DESKTOP = 0xFFFFFFFF`) and always on top (`_NET_WM_STATE_ABOVE`).
+/// Only sends WM ClientMessages when a state is actually missing, preventing unnecessary
+/// post-map re-compositing or flicker when pre-map properties were already honored.
+pub fn ensure_all_windows_above_and_sticky(session: SessionType) {
     if session != SessionType::X11 {
         return;
     }
     std::thread::spawn(|| {
-        // Wait until the compositor's window-open animation settles before updating _NET_WM_DESKTOP
-        // so Mutter doesn't re-evaluate window geometry mid-animation.
-        std::thread::sleep(std::time::Duration::from_millis(220));
-        let _ = stick_pid_windows_x11();
+        // Wait until the compositor's window-open animation settles before verifying states
+        // so Mutter never re-evaluates window geometry mid-animation.
+        std::thread::sleep(std::time::Duration::from_millis(240));
+        let _ = stick_and_raise_pid_windows_x11();
     });
+}
+
+/// Backwards-compatible alias that ensures all mapped ClipCoffer X11 windows stay sticky
+/// across all workspaces and always on top.
+pub fn stick_windows_to_all_workspaces(session: SessionType) {
+    ensure_all_windows_above_and_sticky(session);
 }
 
 /// Centers the main ClipCoffer window on X11 if the window manager placed it near `(0, 0)`
@@ -566,17 +684,20 @@ fn center_named_window_x11(target_title: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-fn stick_pid_windows_x11() -> anyhow::Result<()> {
+fn stick_and_raise_pid_windows_x11() -> anyhow::Result<()> {
     let (conn, screen_num) = x11rb::connect(None)?;
     let root = conn.setup().roots[screen_num].root;
     let client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
     let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
     let desktop_atom = conn.intern_atom(false, b"_NET_WM_DESKTOP")?.reply()?.atom;
+    let state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    let above_atom = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?.reply()?.atom;
 
     let prop = conn
         .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)?
         .reply()?;
     let my_pid = std::process::id();
+    let mut sent_any = false;
 
     if let Some(windows) = prop.value32() {
         for win in windows {
@@ -590,18 +711,50 @@ fn stick_pid_windows_x11() -> anyhow::Result<()> {
             let Some(mut pids) = pid_reply.value32() else {
                 continue;
             };
-            if pids.next() == Some(my_pid) {
-                let event = ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
+            if pids.next() != Some(my_pid) {
+                continue;
+            }
+
+            let is_sticky = conn
+                .get_property(false, win, desktop_atom, AtomEnum::CARDINAL, 0, 1)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().and_then(|mut v| v.next()))
+                == Some(0xFFFF_FFFF);
+            if !is_sticky {
+                let event =
+                    ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
                 let _ = conn.send_event(
                     false,
                     root,
                     EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
                     event,
                 );
+                sent_any = true;
+            }
+
+            let has_above = conn
+                .get_property(false, win, state_atom, AtomEnum::ATOM, 0, 32)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .and_then(|r| r.value32().map(|mut atoms| atoms.any(|a| a == above_atom)))
+                .unwrap_or(false);
+            if !has_above {
+                let above_ev =
+                    ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 2, 0]);
+                let _ = conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    above_ev,
+                );
+                sent_any = true;
             }
         }
     }
-    conn.flush()?;
+    if sent_any {
+        conn.flush()?;
+    }
     Ok(())
 }
 

@@ -65,6 +65,9 @@ pub struct MainWindowController {
     col_save_btn: Button,
     editing_collection_id: Rc<Cell<Option<i64>>>,
     multi_bar: GtkBox,
+    multi_preview_box: GtkBox,
+    merge_nl_btn: Button,
+    merge_comma_btn: Button,
     stack_hud: GtkBox,
     stack_hud_lbl: Label,
     toast_overlay: adw::ToastOverlay,
@@ -86,6 +89,7 @@ pub struct MainWindowController {
     collection_ids: Rc<RefCell<Vec<Option<i64>>>>,
     multi_select_mode: Rc<Cell<bool>>,
     selected_ids: Rc<RefCell<Vec<String>>>,
+    selection_cards: Rc<RefCell<Vec<(String, GtkBox, Label)>>>,
     paste_stack: Rc<RefCell<Vec<ClipboardItem>>>,
 }
 
@@ -409,20 +413,34 @@ impl MainWindowController {
         ));
         hint.add_css_class("cc-meta");
         footer.append(&hint);
-        // --- Multi-Select Bottom Action Bar ---
-        let multi_bar = GtkBox::new(Orientation::Horizontal, 6);
-        multi_bar.set_margin_start(12);
-        multi_bar.set_margin_end(12);
-        multi_bar.set_margin_top(4);
-        multi_bar.set_margin_bottom(4);
+        // --- Multi-Select Bottom Action Panel (Merge Flow Preview + Actions) ---
+        let multi_bar = GtkBox::new(Orientation::Vertical, 6);
+        multi_bar.add_css_class("cc-multi-panel");
         multi_bar.set_visible(false);
 
-        let merge_nl_btn = Button::with_label("Merge (Newline)");
+        let multi_preview_scroll = ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Never)
+            .min_content_height(28)
+            .build();
+        let multi_preview_box = GtkBox::new(Orientation::Horizontal, 4);
+        multi_preview_box.set_valign(Align::Center);
+        multi_preview_scroll.set_child(Some(&multi_preview_box));
+        multi_bar.append(&multi_preview_scroll);
+
+        let multi_actions = GtkBox::new(Orientation::Horizontal, 6);
+
+        let merge_nl_btn = Button::with_label("Merge (↵)");
         merge_nl_btn.add_css_class("suggested-action");
+        merge_nl_btn.set_tooltip_text(Some("Merge selected text items in order (1 → 2 → 3) separated by newlines"));
         let merge_comma_btn = Button::with_label("Merge (, )");
         merge_comma_btn.add_css_class("flat");
+        merge_comma_btn.set_tooltip_text(Some("Merge selected text items in order (1 → 2 → 3) separated by commas"));
         let start_stack_btn = Button::with_label("Paste Stack");
         start_stack_btn.add_css_class("flat");
+        start_stack_btn.set_tooltip_text(Some(
+            "Queue selected items in order (1 → 2 → 3) so you can paste them one by one with Paste Next",
+        ));
 
         let move_to_popover_box = GtkBox::new(Orientation::Vertical, 4);
         move_to_popover_box.set_margin_top(6);
@@ -441,6 +459,10 @@ impl MainWindowController {
         let del_selected_btn = Button::with_label("Delete");
         del_selected_btn.add_css_class("destructive-action");
 
+        let clear_sel_btn = Button::with_label("Clear");
+        clear_sel_btn.add_css_class("flat");
+        clear_sel_btn.set_tooltip_text(Some("Clear selection"));
+
         let multi_spacer = GtkBox::new(Orientation::Horizontal, 0);
         multi_spacer.set_hexpand(true);
 
@@ -452,13 +474,15 @@ impl MainWindowController {
             multi_close_btn.connect_clicked(move |_| sb.set_active(false));
         }
 
-        multi_bar.append(&merge_nl_btn);
-        multi_bar.append(&merge_comma_btn);
-        multi_bar.append(&start_stack_btn);
-        multi_bar.append(&move_to_btn);
-        multi_bar.append(&del_selected_btn);
-        multi_bar.append(&multi_spacer);
-        multi_bar.append(&multi_close_btn);
+        multi_actions.append(&merge_nl_btn);
+        multi_actions.append(&merge_comma_btn);
+        multi_actions.append(&start_stack_btn);
+        multi_actions.append(&move_to_btn);
+        multi_actions.append(&del_selected_btn);
+        multi_actions.append(&clear_sel_btn);
+        multi_actions.append(&multi_spacer);
+        multi_actions.append(&multi_close_btn);
+        multi_bar.append(&multi_actions);
         root_box.append(&multi_bar);
 
         root_box.append(&footer);
@@ -488,6 +512,9 @@ impl MainWindowController {
             col_save_btn: col_save_btn.clone(),
             editing_collection_id: Rc::new(Cell::new(None)),
             multi_bar: multi_bar.clone(),
+            multi_preview_box: multi_preview_box.clone(),
+            merge_nl_btn: merge_nl_btn.clone(),
+            merge_comma_btn: merge_comma_btn.clone(),
             stack_hud: stack_hud.clone(),
             stack_hud_lbl: stack_hud_lbl.clone(),
             toast_overlay,
@@ -509,6 +536,7 @@ impl MainWindowController {
             collection_ids: Rc::new(RefCell::new(vec![None])),
             multi_select_mode: Rc::new(Cell::new(false)),
             selected_ids: Rc::new(RefCell::new(Vec::new())),
+            selection_cards: Rc::new(RefCell::new(Vec::new())),
             paste_stack: Rc::new(RefCell::new(Vec::new())),
         };
 
@@ -631,6 +659,7 @@ impl MainWindowController {
                     c.selected_ids.borrow_mut().clear();
                 }
                 c.reload_history();
+                c.sync_selection_ui();
             });
         }
 
@@ -696,7 +725,15 @@ impl MainWindowController {
                     }
                 }
                 c.reload_history();
+                c.sync_selection_ui();
                 c.show_toast(&format!("Deleted {} item(s)", ids.len()));
+            });
+        }
+        {
+            let c = controller.clone();
+            clear_sel_btn.connect_clicked(move |_| {
+                c.selected_ids.borrow_mut().clear();
+                c.sync_selection_ui();
             });
         }
 
@@ -756,7 +793,10 @@ impl MainWindowController {
             });
         }
 
-        // Clicking/activating a history row copies & pastes it
+        // Clicking/activating a history row:
+        // - In Multi-Select mode: clicking anywhere on the card toggles selection (never pastes)
+        // - Otherwise: copies & pastes the item (dropping RefCell borrows BEFORE calling methods
+        //   that may reload history, preventing BorrowMutError panics across the GTK FFI boundary)
         {
             let c = controller.clone();
             history_list.connect_row_activated(move |_, row| {
@@ -766,12 +806,32 @@ impl MainWindowController {
                 }
                 let idx = idx as usize;
                 let quick_len = c.quick_replacements.borrow().len();
+
+                if c.multi_select_mode.get() {
+                    if idx >= quick_len {
+                        let item_id = c
+                            .current_items
+                            .borrow()
+                            .get(idx - quick_len)
+                            .map(|i| i.id.clone());
+                        if let Some(id) = item_id {
+                            c.toggle_item_selection(&id);
+                        }
+                    }
+                    c.history_list.unselect_all();
+                    return;
+                }
+
                 if idx < quick_len {
-                    if let Some(repl) = c.quick_replacements.borrow().get(idx).cloned() {
+                    let repl = c.quick_replacements.borrow().get(idx).cloned();
+                    if let Some(repl) = repl {
                         c.paste_text_and_hide(&repl.content);
                     }
-                } else if let Some(item) = c.current_items.borrow().get(idx - quick_len).cloned() {
-                    c.select_and_paste_clipboard_item(&item);
+                } else {
+                    let item = c.current_items.borrow().get(idx - quick_len).cloned();
+                    if let Some(item) = item {
+                        c.select_and_paste_clipboard_item(&item);
+                    }
                 }
             });
         }
@@ -887,7 +947,11 @@ impl MainWindowController {
                         if let Some(idx) = digit {
                             let maybe_item = c.current_items.borrow().get(idx).cloned();
                             if let Some(item) = maybe_item {
-                                c.select_and_paste_clipboard_item(&item);
+                                if c.multi_select_mode.get() {
+                                    c.toggle_item_selection(&item.id);
+                                } else {
+                                    c.select_and_paste_clipboard_item(&item);
+                                }
                                 return glib::Propagation::Stop;
                             }
                         }
@@ -1096,6 +1160,7 @@ impl MainWindowController {
         }
         self.selected_ids.borrow_mut().clear();
         self.reload_history();
+        self.sync_selection_ui();
         self.show_toast(&format!("Moved {count} item(s) to {label}"));
     }
 
@@ -1207,6 +1272,7 @@ impl MainWindowController {
             self.history_list.remove(&child);
         }
         self.quick_replacements.borrow_mut().clear();
+        self.selection_cards.borrow_mut().clear();
         self.rendered_history_count.set(0);
 
         let query = self.search_entry.text().to_string();
@@ -1311,6 +1377,10 @@ impl MainWindowController {
                 .borrow_mut()
                 .retain(|(id, _), _| live_ids.contains(id.as_str()));
         }
+
+        if self.multi_select_mode.get() {
+            self.sync_selection_ui();
+        }
     }
 
     fn load_more_history_rows(&self) {
@@ -1409,21 +1479,26 @@ impl MainWindowController {
         }
 
         if self.multi_select_mode.get() {
-            let cb = CheckButton::new();
-            cb.set_active(self.selected_ids.borrow().contains(&item.id));
-            let c = self.clone();
-            let id_sel = item.id.clone();
-            cb.connect_toggled(move |b| {
-                let mut list = c.selected_ids.borrow_mut();
-                if b.is_active() {
-                    if !list.contains(&id_sel) {
-                        list.push(id_sel.clone());
-                    }
-                } else {
-                    list.retain(|x| x != &id_sel);
-                }
-            });
-            card.append(&cb);
+            let order_pos = self
+                .selected_ids
+                .borrow()
+                .iter()
+                .position(|id| id == &item.id)
+                .map(|p| p + 1);
+            let badge_text = order_pos.map(|n| n.to_string()).unwrap_or_default();
+            let badge = Label::new(Some(&badge_text));
+            badge.add_css_class("cc-sel-badge");
+            badge.set_valign(Align::Center);
+            badge.set_halign(Align::Center);
+            badge.set_xalign(0.5);
+            if order_pos.is_some() {
+                badge.add_css_class("cc-sel-badge-active");
+                card.add_css_class("cc-card-selected");
+            }
+            self.selection_cards
+                .borrow_mut()
+                .push((item.id.clone(), card.clone(), badge.clone()));
+            card.append(&badge);
         }
 
         if row_idx < 9 {
@@ -2240,26 +2315,196 @@ impl MainWindowController {
         }
     }
 
+    fn toggle_item_selection(&self, id: &str) {
+        {
+            let mut list = self.selected_ids.borrow_mut();
+            if let Some(pos) = list.iter().position(|x| x == id) {
+                list.remove(pos);
+            } else {
+                list.push(id.to_string());
+            }
+        }
+        self.sync_selection_ui();
+    }
+
+    /// Resolves selected item IDs in their exact user-clicked selection order (`1, 2, 3, ...`),
+    /// checking currently loaded items first and falling back to the database if filtered out.
+    fn resolve_selected_items_in_order(&self, sel_ids: &[String]) -> Vec<ClipboardItem> {
+        let current = self.current_items.borrow().clone();
+        let mut missing_any = false;
+        for id in sel_ids {
+            if !current.iter().any(|i| &i.id == id) {
+                missing_any = true;
+                break;
+            }
+        }
+        let db_fallback = if missing_any {
+            self.ctx
+                .db
+                .lock()
+                .ok()
+                .and_then(|db| db.get_all_items().ok())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        sel_ids
+            .iter()
+            .filter_map(|id| {
+                current
+                    .iter()
+                    .find(|i| &i.id == id)
+                    .or_else(|| db_fallback.iter().find(|i| &i.id == id))
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// Updates card order badges (`1`, `2`, `3`, ...), card selection highlights, and the live
+    /// merge-order preview flow in-place without reloading the list or jumping scroll position.
+    fn sync_selection_ui(&self) {
+        let sel_ids = self.selected_ids.borrow().clone();
+
+        for (id, card, badge) in self.selection_cards.borrow().iter() {
+            if let Some(pos) = sel_ids.iter().position(|x| x == id) {
+                badge.set_text(&format!("{}", pos + 1));
+                badge.add_css_class("cc-sel-badge-active");
+                card.add_css_class("cc-card-selected");
+            } else {
+                badge.set_text("");
+                badge.remove_css_class("cc-sel-badge-active");
+                card.remove_css_class("cc-card-selected");
+            }
+        }
+
+        while let Some(child) = self.multi_preview_box.first_child() {
+            self.multi_preview_box.remove(&child);
+        }
+
+        if sel_ids.is_empty() {
+            let hint = Label::new(Some(
+                "Click any cards in order — they will merge as  1 ➜ 2 ➜ 3",
+            ));
+            hint.add_css_class("cc-meta");
+            self.multi_preview_box.append(&hint);
+            self.merge_nl_btn.set_label("Merge (↵)");
+            self.merge_comma_btn.set_label("Merge (, )");
+            self.merge_nl_btn.set_tooltip_text(Some(
+                "Merge selected text items in order (1 → 2 → 3) separated by newlines",
+            ));
+            self.merge_comma_btn.set_tooltip_text(Some(
+                "Merge selected text items in order (1 → 2 → 3) separated by commas",
+            ));
+            return;
+        }
+
+        let ordered_items = self.resolve_selected_items_in_order(&sel_ids);
+
+        let prefix = Label::new(Some("Merge order:"));
+        prefix.add_css_class("cc-meta");
+        prefix.set_margin_end(4);
+        self.multi_preview_box.append(&prefix);
+
+        for (idx, item) in ordered_items.iter().enumerate() {
+            if idx > 0 {
+                let arrow = Label::new(Some("➜"));
+                arrow.add_css_class("cc-merge-arrow");
+                self.multi_preview_box.append(&arrow);
+            }
+
+            let snippet = match item.item_type {
+                ClipboardItemType::Image => "[Image]".to_string(),
+                _ => {
+                    let single: String = item
+                        .content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let mut chars = single.chars();
+                    let short: String = chars.by_ref().take(18).collect();
+                    if chars.next().is_some() {
+                        format!("{short}…")
+                    } else if short.is_empty() {
+                        "(empty)".to_string()
+                    } else {
+                        short
+                    }
+                }
+            };
+
+            let chip_box = GtkBox::new(Orientation::Horizontal, 5);
+            let num_lbl = Label::new(Some(&format!("{}", idx + 1)));
+            num_lbl.add_css_class("cc-merge-chip-num");
+            num_lbl.set_valign(Align::Center);
+            num_lbl.set_halign(Align::Center);
+            num_lbl.set_xalign(0.5);
+
+            let txt_lbl = Label::new(Some(&snippet));
+            txt_lbl.add_css_class("cc-merge-chip-text");
+            txt_lbl.set_valign(Align::Center);
+
+            chip_box.append(&num_lbl);
+            chip_box.append(&txt_lbl);
+
+            let chip_btn = Button::builder().child(&chip_box).build();
+            chip_btn.add_css_class("flat");
+            chip_btn.add_css_class("cc-merge-chip");
+            chip_btn.set_tooltip_text(Some(&format!(
+                "#{} — Click to remove from selection",
+                idx + 1
+            )));
+            {
+                let c = self.clone();
+                let id_remove = item.id.clone();
+                chip_btn.connect_clicked(move |_| c.toggle_item_selection(&id_remove));
+            }
+            self.multi_preview_box.append(&chip_btn);
+        }
+
+        let text_parts: Vec<String> = ordered_items
+            .iter()
+            .filter(|i| i.item_type != ClipboardItemType::Image)
+            .map(|i| i.content.clone())
+            .collect();
+        let count = text_parts.len();
+        self.merge_nl_btn
+            .set_label(&format!("Merge ↵ ({count})"));
+        self.merge_comma_btn
+            .set_label(&format!("Merge , ({count})"));
+
+        if !text_parts.is_empty() {
+            let preview_nl = truncate_preview(&text_parts.join("\n"), 240);
+            let preview_comma = truncate_preview(&text_parts.join(", "), 240);
+            self.merge_nl_btn.set_tooltip_text(Some(&format!(
+                "Merge {count} item(s) in order (1 → {count}) with newlines:\n\n{preview_nl}"
+            )));
+            self.merge_comma_btn.set_tooltip_text(Some(&format!(
+                "Merge {count} item(s) in order (1 → {count}) with commas:\n\n{preview_comma}"
+            )));
+        }
+    }
+
     fn merge_selected_and_paste(&self, sep: &str) {
         let sel_ids = self.selected_ids.borrow().clone();
         if sel_ids.is_empty() {
             self.show_toast("Select items first");
             return;
         }
-        let items = self.current_items.borrow();
-        let parts: Vec<String> = sel_ids
-            .iter()
-            .filter_map(|id| items.iter().find(|i| &i.id == id))
+        let ordered = self.resolve_selected_items_in_order(&sel_ids);
+        let parts: Vec<String> = ordered
+            .into_iter()
             .filter(|i| i.item_type != ClipboardItemType::Image)
-            .map(|i| i.content.clone())
+            .map(|i| i.content)
             .collect();
-        drop(items);
         if parts.is_empty() {
             self.show_toast("No text items selected to merge");
             return;
         }
         let merged = parts.join(sep);
-        tracing::info!("Merged {} selected clipboard items", parts.len());
+        tracing::info!("Merged {} selected clipboard items in selection order", parts.len());
+        self.selected_ids.borrow_mut().clear();
+        self.sync_selection_ui();
         self.paste_text_and_hide(&merged);
     }
 
@@ -2269,12 +2514,7 @@ impl MainWindowController {
             self.show_toast("Select items first for Paste Stack");
             return;
         }
-        let items = self.current_items.borrow();
-        let queued: Vec<ClipboardItem> = sel_ids
-            .iter()
-            .filter_map(|id| items.iter().find(|i| &i.id == id).cloned())
-            .collect();
-        drop(items);
+        let queued = self.resolve_selected_items_in_order(&sel_ids);
         if queued.is_empty() {
             return;
         }
@@ -2283,6 +2523,8 @@ impl MainWindowController {
         self.stack_hud_lbl
             .set_text(&format!("Sequential Paste Stack: {total} item(s) remaining"));
         self.stack_hud.set_visible(true);
+        self.selected_ids.borrow_mut().clear();
+        self.sync_selection_ui();
         tracing::info!("Started Sequential Paste Stack with {total} item(s)");
     }
 
@@ -2306,6 +2548,16 @@ impl MainWindowController {
         } else {
             self.stack_hud.set_visible(false);
         }
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 

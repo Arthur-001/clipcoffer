@@ -1975,10 +1975,10 @@ impl ShelfWindowController {
         if paths.is_empty() {
             return;
         }
-        let card = if let Some(first) = self.shelves.borrow().first().cloned() {
-            first
-        } else {
-            self.spawn_new_card()
+        let existing = self.shelves.borrow().first().cloned();
+        let card = match existing {
+            Some(first) => first,
+            None => self.spawn_new_card(),
         };
         card.add_paths(paths);
         card.show_expanded();

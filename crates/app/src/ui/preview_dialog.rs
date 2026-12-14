@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::gdk;
@@ -6,7 +6,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DropDown, EventControllerKey, Label, Orientation, Picture,
-    ScrolledWindow, StringList, TextTag, TextView, WrapMode,
+    ScrolledWindow, StringList, TextTag, TextView, ToggleButton, WrapMode,
 };
 use libadwaita as adw;
 use libadwaita::prelude::*;
@@ -119,6 +119,13 @@ fn open_text_preview(
     stats_lbl.set_halign(Align::Start);
     header.append(&stats_lbl);
 
+    let single_line_btn = ToggleButton::with_label("Single Line");
+    single_line_btn.add_css_class("cc-tab-pill");
+    single_line_btn.set_tooltip_text(Some(
+        "Combine all lines into a single line (click again to restore multi-line)",
+    ));
+    header.append(&single_line_btn);
+
     let transform_labels: Vec<&str> = std::iter::once("Transform…")
         .chain(TextTransform::ALL.iter().map(|t| t.label()))
         .collect();
@@ -171,6 +178,32 @@ fn open_text_preview(
         text_view.buffer().connect_changed(move |buf| {
             let txt = buf.text(&buf.start_iter(), &buf.end_iter(), false);
             st.set_text(&text_stats(&txt));
+        });
+    }
+
+    // Toggle combining all lines into a single line (reversible back to original multi-line form)
+    {
+        let tv = text_view.clone();
+        let st = status_lbl.clone();
+        let saved_multiline: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        single_line_btn.connect_toggled(move |btn| {
+            let buf = tv.buffer();
+            if btn.is_active() {
+                let current = buf
+                    .text(&buf.start_iter(), &buf.end_iter(), false)
+                    .to_string();
+                let collapsed = combine_to_single_line(&current);
+                *saved_multiline.borrow_mut() = Some(current);
+                buf.set_text(&collapsed);
+                apply_syntax_highlight(&buf, &collapsed);
+                st.set_text("Combined into a single line (click Single Line again to restore)");
+                st.set_visible(true);
+            } else if let Some(original) = saved_multiline.borrow_mut().take() {
+                buf.set_text(&original);
+                apply_syntax_highlight(&buf, &original);
+                st.set_text("Restored multi-line format");
+                st.set_visible(true);
+            }
         });
     }
 
@@ -710,5 +743,33 @@ fn apply_syntax_highlight(buffer: &gtk4::TextBuffer, text: &str) {
             buffer.apply_tag(&tag, &start, &end);
             char_offset += piece_chars;
         }
+    }
+}
+
+/// Combines multi-line text into a single line by trimming each non-empty line and joining with spaces.
+fn combine_to_single_line(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::combine_to_single_line;
+
+    #[test]
+    fn combine_to_single_line_joins_multiline_cleanly() {
+        let input = "Hello world,\n  this is line two\n\n\tand line three.\r\n";
+        assert_eq!(
+            combine_to_single_line(input),
+            "Hello world, this is line two and line three."
+        );
+    }
+
+    #[test]
+    fn combine_to_single_line_handles_already_single_line() {
+        assert_eq!(combine_to_single_line("just one line"), "just one line");
     }
 }

@@ -232,6 +232,73 @@ textview.cc-textarea text {{
     border-left: 3px solid {m_accent};
 }}
 
+.cc-card-selected {{
+    background: {m_accent_soft};
+    border: 1.5px solid {m_accent};
+}}
+
+.cc-card-selected:hover {{
+    background: {m_accent_soft};
+    border-color: {m_accent};
+}}
+
+.cc-sel-badge {{
+    min-width: 24px;
+    min-height: 24px;
+    border-radius: 999px;
+    border: 1.5px solid rgba({m_border}, 0.65);
+    background: rgba({m_hover}, 0.45);
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 800;
+}}
+
+.cc-sel-badge-active {{
+    background: {m_accent};
+    border-color: {m_accent};
+    color: #0b1120;
+}}
+
+.cc-multi-panel {{
+    background: rgba({m_card}, 0.94);
+    border-top: 1px solid rgba({m_border}, 0.38);
+    padding: 8px 12px 6px 12px;
+}}
+
+.cc-merge-chip {{
+    background: {m_accent_soft};
+    border: 1px solid rgba({m_border}, 0.48);
+    border-radius: 999px;
+    padding: 2px 9px 2px 3px;
+    min-height: 24px;
+}}
+
+.cc-merge-chip:hover {{
+    border-color: {m_accent};
+}}
+
+.cc-merge-chip-num {{
+    min-width: 18px;
+    min-height: 18px;
+    border-radius: 999px;
+    background: {m_accent};
+    color: #0b1120;
+    font-size: 10px;
+    font-weight: 800;
+}}
+
+.cc-merge-chip-text {{
+    color: #f1f5f9;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+.cc-merge-arrow {{
+    color: {m_accent};
+    font-size: 11px;
+    font-weight: 700;
+}}
+
 .cc-preview {{
     color: #f1f5f9;
     font-size: 13px;

@@ -187,6 +187,29 @@ pub fn init_logging(enabled: Arc<AtomicBool>) {
         .with(stdout_layer.with_filter(stdout_filter))
         .with(file_layer.with_filter(file_filter))
         .try_init();
+
+    // Ensure panics (including those inside GTK signal handlers) are recorded in clipcoffer.log
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic payload>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown location>".to_string());
+        let bt = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            location = %location,
+            payload = %payload,
+            backtrace = %bt,
+            "FATAL PANIC in ClipCoffer"
+        );
+        prev_hook(info);
+    }));
 }
 
 /// Reads current resident set size (RSS) in megabytes from `/proc/self/status`.

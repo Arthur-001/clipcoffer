@@ -129,6 +129,17 @@ pub fn language_state(code: &str) -> LangInstallState {
     }
 }
 
+/// Returns the file size in bytes of a locally downloaded OCR language pack, if present.
+pub fn local_language_size_bytes(code: &str) -> Option<u64> {
+    let path = tessdata_dir().join(format!("{code}.traineddata"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() {
+        None
+    } else {
+        Some(meta.len())
+    }
+}
+
 pub fn list_installed_languages() -> Vec<String> {
     let _ = sync_system_tessdata();
     let dir = tessdata_dir();

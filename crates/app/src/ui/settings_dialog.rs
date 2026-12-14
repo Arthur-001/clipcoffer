@@ -13,7 +13,12 @@ use clipcoffer_core::backup::{export_replacements, import_replacements};
 use clipcoffer_core::keyring::KeySource;
 use clipcoffer_core::ocr::{
     detect_tesseract_version, download_language, language_state, list_installed_languages,
-    remove_local_language, sync_system_tessdata, LangInstallState, OCR_LANGUAGES,
+    local_language_size_bytes, remove_local_language, sync_system_tessdata, LangInstallState,
+    OCR_LANGUAGES,
+};
+use clipcoffer_core::symbols::{
+    download_symbol_language, is_symbol_lang_installed, remove_symbol_language,
+    symbol_lang_size_bytes, SYMBOL_LANGUAGES,
 };
 use clipcoffer_core::{
     default_ignored_apps, AppSettings, AVAILABLE_SHELF_THEMES, AVAILABLE_THEMES,
@@ -685,13 +690,22 @@ pub fn open_settings_dialog(
     for lang in OCR_LANGUAGES {
         let state = language_state(lang.code);
         let subtitle_str = match state {
-            LangInstallState::SystemSymlink => "Installed (System)",
-            LangInstallState::LocalDownloaded => "Installed (Local)",
-            LangInstallState::NotInstalled => "Not downloaded",
+            LangInstallState::SystemSymlink => "Installed (System)".to_string(),
+            LangInstallState::LocalDownloaded => {
+                if let Some(bytes) = local_language_size_bytes(lang.code) {
+                    format!(
+                        "Installed (Downloaded · {:.1} MB)",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    )
+                } else {
+                    "Installed (Downloaded)".to_string()
+                }
+            }
+            LangInstallState::NotInstalled => "Not downloaded".to_string(),
         };
         let row = adw::ActionRow::builder()
             .title(format!("{} — {} ({})", lang.name, lang.native_name, lang.code))
-            .subtitle(subtitle_str)
+            .subtitle(&subtitle_str)
             .build();
 
         let active_sw = Switch::new();
@@ -715,15 +729,21 @@ pub fn open_settings_dialog(
         }
 
         let action_btn = match state {
-            LangInstallState::NotInstalled => Button::with_label("Download"),
+            LangInstallState::NotInstalled => {
+                let b = Button::with_label("Download");
+                b.set_tooltip_text(Some("Download this OCR language pack"));
+                b
+            }
             LangInstallState::LocalDownloaded => {
-                let b = Button::with_label("Remove");
+                let b = Button::with_label("Delete");
                 b.add_css_class("destructive-action");
+                b.set_tooltip_text(Some("Delete this downloaded OCR language pack from disk"));
                 b
             }
             LangInstallState::SystemSymlink => {
                 let b = Button::with_label("System");
                 b.set_sensitive(false);
+                b.set_tooltip_text(Some("Installed via system package manager"));
                 b
             }
         };
@@ -735,18 +755,30 @@ pub fn open_settings_dialog(
             let sw_c = active_sw.clone();
             let btn_c = action_btn.clone();
             let dlg_c = dialog.clone();
+            let set_c = active_ocr_langs.clone();
+            let ctx_c = ctx.clone();
             action_btn.connect_clicked(move |_| {
                 let current_state = language_state(&code);
                 if current_state == LangInstallState::LocalDownloaded {
                     if let Err(err) = remove_local_language(&code) {
-                        dlg_c.add_toast(adw::Toast::new(&format!("Remove failed: {err}")));
+                        dlg_c.add_toast(adw::Toast::new(&format!("Delete failed: {err}")));
                     } else {
+                        set_c.borrow_mut().remove(&code);
+                        if let Ok(db) = ctx_c.db.lock() {
+                            if let Ok(mut s) = db.get_settings() {
+                                s.ocr_active_langs.retain(|l| l != &code);
+                                let _ = db.update_settings(&s);
+                            }
+                        }
                         row_c.set_subtitle("Not downloaded");
                         sw_c.set_active(false);
                         sw_c.set_sensitive(false);
                         btn_c.set_label("Download");
                         btn_c.remove_css_class("destructive-action");
-                        dlg_c.add_toast(adw::Toast::new(&format!("Removed '{code}' language pack")));
+                        btn_c.set_tooltip_text(Some("Download this OCR language pack"));
+                        dlg_c.add_toast(adw::Toast::new(&format!(
+                            "Deleted '{code}' OCR language pack"
+                        )));
                     }
                     return;
                 }
@@ -770,10 +802,21 @@ pub fn open_settings_dialog(
                 glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
                     match rx.try_recv() {
                         Ok(Ok(_)) => {
-                            row_u.set_subtitle("Installed (Local)");
+                            let sub = if let Some(bytes) = local_language_size_bytes(&code_u) {
+                                format!(
+                                    "Installed (Downloaded · {:.1} MB)",
+                                    bytes as f64 / (1024.0 * 1024.0)
+                                )
+                            } else {
+                                "Installed (Downloaded)".to_string()
+                            };
+                            row_u.set_subtitle(&sub);
                             sw_u.set_sensitive(true);
-                            btn_u.set_label("Remove");
+                            btn_u.set_label("Delete");
                             btn_u.add_css_class("destructive-action");
+                            btn_u.set_tooltip_text(Some(
+                                "Delete this downloaded OCR language pack from disk",
+                            ));
                             btn_u.set_sensitive(true);
                             dlg_u.add_toast(adw::Toast::new(&format!(
                                 "Downloaded OCR language '{code_u}'"
@@ -801,6 +844,125 @@ pub fn open_settings_dialog(
 
     let _ = list_installed_languages();
     ocr_page.add(&langs_group);
+
+    // --- Symbols & Emoji Multi-Language Search Packs (Unicode CLDR) ---
+    let sym_langs_group = adw::PreferencesGroup::builder()
+        .title("Symbols & Emoji Search Languages")
+        .description("English is built-in. Download additional Unicode CLDR language packs (~50 KB each) to search emojis, flags, and symbols in other languages.")
+        .build();
+
+    for lang in SYMBOL_LANGUAGES {
+        let installed = is_symbol_lang_installed(lang.code);
+        let subtitle_str = if lang.builtin {
+            "Built-in (always active)".to_string()
+        } else if installed {
+            if let Some(bytes) = symbol_lang_size_bytes(lang.code) {
+                format!("Installed ({:.0} KB)", (bytes as f64 / 1024.0).max(1.0))
+            } else {
+                "Installed".to_string()
+            }
+        } else {
+            "Not downloaded".to_string()
+        };
+
+        let row = adw::ActionRow::builder()
+            .title(format!("{} — {} ({})", lang.name, lang.native_name, lang.code))
+            .subtitle(&subtitle_str)
+            .build();
+
+        let action_btn = if lang.builtin {
+            let b = Button::with_label("Built-in");
+            b.set_sensitive(false);
+            b
+        } else if installed {
+            let b = Button::with_label("Delete");
+            b.add_css_class("destructive-action");
+            b.set_tooltip_text(Some("Delete this downloaded CLDR search language pack"));
+            b
+        } else {
+            let b = Button::with_label("Download");
+            b.set_tooltip_text(Some("Download official Unicode CLDR search keywords for this language"));
+            b
+        };
+        action_btn.set_valign(gtk4::Align::Center);
+
+        if !lang.builtin {
+            let code = lang.code.to_string();
+            let row_c = row.clone();
+            let btn_c = action_btn.clone();
+            let dlg_c = dialog.clone();
+            action_btn.connect_clicked(move |_| {
+                if is_symbol_lang_installed(&code) {
+                    if let Err(err) = remove_symbol_language(&code) {
+                        dlg_c.add_toast(adw::Toast::new(&format!("Delete failed: {err}")));
+                    } else {
+                        row_c.set_subtitle("Not downloaded");
+                        btn_c.set_label("Download");
+                        btn_c.remove_css_class("destructive-action");
+                        btn_c.set_tooltip_text(Some(
+                            "Download official Unicode CLDR search keywords for this language",
+                        ));
+                        dlg_c.add_toast(adw::Toast::new(&format!(
+                            "Deleted '{code}' symbol search language pack"
+                        )));
+                    }
+                    return;
+                }
+
+                btn_c.set_sensitive(false);
+                btn_c.set_label("Downloading…");
+                row_c.set_subtitle("Downloading from Unicode CLDR…");
+
+                let code_bg = code.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let res = download_symbol_language(&code_bg);
+                    let _ = tx.send(res);
+                });
+
+                let row_u = row_c.clone();
+                let btn_u = btn_c.clone();
+                let dlg_u = dlg_c.clone();
+                let code_u = code.clone();
+                glib::timeout_add_local(std::time::Duration::from_millis(60), move || {
+                    match rx.try_recv() {
+                        Ok(Ok(_)) => {
+                            let sub = if let Some(bytes) = symbol_lang_size_bytes(&code_u) {
+                                format!("Installed ({:.0} KB)", (bytes as f64 / 1024.0).max(1.0))
+                            } else {
+                                "Installed".to_string()
+                            };
+                            row_u.set_subtitle(&sub);
+                            btn_u.set_label("Delete");
+                            btn_u.add_css_class("destructive-action");
+                            btn_u.set_tooltip_text(Some(
+                                "Delete this downloaded CLDR search language pack",
+                            ));
+                            btn_u.set_sensitive(true);
+                            dlg_u.add_toast(adw::Toast::new(&format!(
+                                "Downloaded '{code_u}' symbol search language pack"
+                            )));
+                            glib::ControlFlow::Break
+                        }
+                        Ok(Err(err)) => {
+                            row_u.set_subtitle("Download failed");
+                            btn_u.set_label("Download");
+                            btn_u.set_sensitive(true);
+                            dlg_u.add_toast(adw::Toast::new(&format!("{err}")));
+                            glib::ControlFlow::Break
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                    }
+                });
+            });
+        }
+
+        row.add_suffix(&action_btn);
+        sym_langs_group.add(&row);
+    }
+
+    ocr_page.add(&sym_langs_group);
     dialog.add(&ocr_page);
 
     // --- Wire Backup Actions ---

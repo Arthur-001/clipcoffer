@@ -604,6 +604,102 @@ pub fn ensure_all_windows_above_and_sticky(session: SessionType) {
     });
 }
 
+/// Actively raises, pins sticky/above, and focuses a ClipCoffer window on X11 via
+/// `_NET_ACTIVE_WINDOW` (`source_indication = 2`). Used when activated from the desktop
+/// App Menu / Dock while GNOME Shell's Overview animation is closing so the window never
+/// lands behind other applications.
+pub fn activate_x11_window_by_title(session: SessionType, title: &str) {
+    if session != SessionType::X11 {
+        return;
+    }
+    let title = title.to_string();
+    std::thread::spawn(move || {
+        let _ = activate_x11_window_by_title_inner(&title);
+    });
+}
+
+fn activate_x11_window_by_title_inner(target_title: &str) -> anyhow::Result<()> {
+    let (conn, screen_num) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen_num].root;
+
+    let client_list_atom = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    let pid_atom = conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+    let wm_name_atom = conn.intern_atom(false, b"_NET_WM_NAME")?.reply()?.atom;
+    let utf8_atom = conn.intern_atom(false, b"UTF8_STRING")?.reply()?.atom;
+    let desktop_atom = conn.intern_atom(false, b"_NET_WM_DESKTOP")?.reply()?.atom;
+    let state_atom = conn.intern_atom(false, b"_NET_WM_STATE")?.reply()?.atom;
+    let above_atom = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE")?.reply()?.atom;
+    let active_atom = conn.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+
+    let prop = conn
+        .get_property(false, root, client_list_atom, AtomEnum::WINDOW, 0, 1024)?
+        .reply()?;
+    let my_pid = std::process::id();
+    let server_time = get_x11_server_time(&conn, root).unwrap_or(0);
+
+    if let Some(windows) = prop.value32() {
+        for win in windows {
+            let Ok(pid_reply) = conn
+                .get_property(false, win, pid_atom, AtomEnum::CARDINAL, 0, 1)?
+                .reply()
+            else {
+                continue;
+            };
+            if pid_reply.value32().and_then(|mut v| v.next()) != Some(my_pid) {
+                continue;
+            }
+            let name = conn
+                .get_property(false, win, wm_name_atom, utf8_atom, 0, 128)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    conn.get_property(false, win, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 128)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .map(|r| String::from_utf8_lossy(&r.value).into_owned())
+                })
+                .unwrap_or_default();
+            if name != target_title {
+                continue;
+            }
+
+            let sticky_ev =
+                ClientMessageEvent::new(32, win, desktop_atom, [0xFFFF_FFFF, 2, 0, 0, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                sticky_ev,
+            );
+            let above_ev =
+                ClientMessageEvent::new(32, win, state_atom, [1, above_atom, 0, 2, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                above_ev,
+            );
+            let active_ev =
+                ClientMessageEvent::new(32, win, active_atom, [2, server_time, 0, 0, 0]);
+            let _ = conn.send_event(
+                false,
+                root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                active_ev,
+            );
+            let _ = conn.configure_window(
+                win,
+                &ConfigureWindowAux::new().stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            );
+            conn.flush()?;
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Backwards-compatible alias that ensures all mapped ClipCoffer X11 windows stay sticky
 /// across all workspaces and always on top.
 pub fn stick_windows_to_all_workspaces(session: SessionType) {

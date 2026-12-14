@@ -21,6 +21,7 @@ use clipcoffer_core::{
     ClipboardItem, ClipboardItemType, NewReplacementItem, PinUpdate, ReplacementItem, APP_NAME,
 };
 use clipcoffer_platform::hotkeys::{
+    activate_x11_window_by_title, center_window_on_x11_if_origin,
     ensure_all_windows_above_and_sticky, prepare_x11_window_before_present,
 };
 use clipcoffer_platform::paste::simulate_paste;
@@ -1250,6 +1251,41 @@ impl MainWindowController {
             self.window.present();
         }
         ensure_all_windows_above_and_sticky(self.ctx.session);
+    }
+
+    /// Presents and focuses the main window when launched from the desktop App Menu / Dock.
+    /// Guards against GNOME Shell's Overview closing animation stealing focus or pushing
+    /// the window behind other apps, matching the exact centered on-top behavior of Ctrl+Alt+V.
+    pub fn show_and_focus_from_launcher(&self) {
+        self.suppress_auto_hide.set(true);
+        if self.window.is_visible() {
+            // Re-hide cleanly first so prepare_x11_window_before_present centers on the active monitor
+            self.window.set_visible(false);
+            if let Some(display) = gdk::Display::default() {
+                display.sync();
+            }
+        }
+        self.show_and_focus();
+        activate_x11_window_by_title(self.ctx.session, APP_NAME);
+        if self.ctx.settings().center_window {
+            center_window_on_x11_if_origin(self.ctx.session, APP_NAME);
+        }
+
+        let c = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(180), move || {
+            if c.window.is_visible() {
+                activate_x11_window_by_title(c.ctx.session, APP_NAME);
+                c.window.present();
+                if c.stack.visible_child_name().as_deref() != Some("symbols") {
+                    c.search_entry.grab_focus();
+                }
+            }
+        });
+
+        let c2 = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(450), move || {
+            c2.suppress_auto_hide.set(false);
+        });
     }
 
     pub fn show_toast(&self, msg: &str) {

@@ -1,5 +1,22 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
+
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use uuid::Uuid;
+
+use crate::app_data_dir;
+use crate::error::{CoreError, Result};
+
+const CLDR_EN_GZ: &[u8] = include_bytes!("../assets/cldr_en.json.gz");
+const CLDR_JSON_BASE: &str =
+    "https://raw.githubusercontent.com/unicode-org/cldr-json/main/cldr-json";
 
 #[derive(Debug, Clone)]
 pub struct SymbolEntry {
@@ -10,6 +27,41 @@ pub struct SymbolEntry {
     pub codepoint: String,
     pub is_emoji: bool,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolLangInfo {
+    pub code: &'static str,
+    pub name: &'static str,
+    pub native_name: &'static str,
+    pub builtin: bool,
+}
+
+pub const SYMBOL_LANGUAGES: &[SymbolLangInfo] = &[
+    SymbolLangInfo { code: "en", name: "English", native_name: "English", builtin: true },
+    SymbolLangInfo { code: "fa", name: "Persian (Farsi)", native_name: "فارسی", builtin: false },
+    SymbolLangInfo { code: "ar", name: "Arabic", native_name: "العربية", builtin: false },
+    SymbolLangInfo { code: "de", name: "German", native_name: "Deutsch", builtin: false },
+    SymbolLangInfo { code: "es", name: "Spanish", native_name: "Español", builtin: false },
+    SymbolLangInfo { code: "fr", name: "French", native_name: "Français", builtin: false },
+    SymbolLangInfo { code: "it", name: "Italian", native_name: "Italiano", builtin: false },
+    SymbolLangInfo { code: "pt", name: "Portuguese", native_name: "Português", builtin: false },
+    SymbolLangInfo { code: "ru", name: "Russian", native_name: "Русский", builtin: false },
+    SymbolLangInfo { code: "tr", name: "Turkish", native_name: "Türkçe", builtin: false },
+    SymbolLangInfo { code: "zh", name: "Chinese (Simplified)", native_name: "简体中文", builtin: false },
+    SymbolLangInfo { code: "ja", name: "Japanese", native_name: "日本語", builtin: false },
+    SymbolLangInfo { code: "ko", name: "Korean", native_name: "한국어", builtin: false },
+    SymbolLangInfo { code: "hi", name: "Hindi", native_name: "हिन्दी", builtin: false },
+    SymbolLangInfo { code: "nl", name: "Dutch", native_name: "Nederlands", builtin: false },
+    SymbolLangInfo { code: "pl", name: "Polish", native_name: "Polski", builtin: false },
+    SymbolLangInfo { code: "uk", name: "Ukrainian", native_name: "Українська", builtin: false },
+    SymbolLangInfo { code: "sv", name: "Swedish", native_name: "Svenska", builtin: false },
+    SymbolLangInfo { code: "el", name: "Greek", native_name: "Ελληνικά", builtin: false },
+    SymbolLangInfo { code: "he", name: "Hebrew", native_name: "עברית", builtin: false },
+    SymbolLangInfo { code: "id", name: "Indonesian", native_name: "Bahasa Indonesia", builtin: false },
+    SymbolLangInfo { code: "vi", name: "Vietnamese", native_name: "Tiếng Việt", builtin: false },
+    SymbolLangInfo { code: "th", name: "Thai", native_name: "ไทย", builtin: false },
+    SymbolLangInfo { code: "cs", name: "Czech", native_name: "Čeština", builtin: false },
+];
 
 pub const EMOJI_CATEGORIES: &[&str] = &[
     "All",
@@ -173,6 +225,7 @@ const GENERAL_PRIORITY: &[PrioritySpec] = &[
     PrioritySpec { ch: '©', category: "Technical & Keyboard", aliases: "copyright legal" },
     PrioritySpec { ch: '®', category: "Technical & Keyboard", aliases: "registered trademark legal" },
     PrioritySpec { ch: '™', category: "Technical & Keyboard", aliases: "trademark tm legal" },
+    PrioritySpec { ch: '℠', category: "Technical & Keyboard", aliases: "service mark sm legal" },
     PrioritySpec { ch: '№', category: "Technical & Keyboard", aliases: "numero number sign" },
     PrioritySpec { ch: '⌘', category: "Technical & Keyboard", aliases: "command cmd mac keyboard" },
     PrioritySpec { ch: '⌥', category: "Technical & Keyboard", aliases: "option alt mac keyboard" },
@@ -186,12 +239,14 @@ const GENERAL_PRIORITY: &[PrioritySpec] = &[
 ];
 
 const GENERAL_BLOCKS: &[BlockSpec] = &[
-    // General Punctuation (dashes, quotes, bullets, daggers, etc.)
-    BlockSpec { start: 0x2010, end: 0x2027, category: "Dashes & Lines", extra_keywords: "dash hyphen line punctuation" },
+    // Dashes & Horizontal/Vertical bars only (cleanly separated from quotes)
+    BlockSpec { start: 0x2010, end: 0x2017, category: "Dashes & Lines", extra_keywords: "dash hyphen line underline" },
+    // Quotes, bullets, daggers, ellipses, supplemental punctuation
+    BlockSpec { start: 0x2018, end: 0x2027, category: "Punctuation & Quotes", extra_keywords: "quote bullet dagger punctuation" },
     BlockSpec { start: 0x2030, end: 0x205E, category: "Punctuation & Quotes", extra_keywords: "punctuation quote mark" },
     BlockSpec { start: 0x2E00, end: 0x2E4F, category: "Punctuation & Quotes", extra_keywords: "supplemental punctuation dash" },
-    // Stars, Dingbats & Misc Symbols
-    BlockSpec { start: 0x2700, end: 0x27BF, category: "Stars & Marks", extra_keywords: "dingbat star check cross mark" },
+    // Dingbats (stars, checkmarks, crosses, ornaments; excluding circled numbers 2776..2793 & arrows 2794..27BF)
+    BlockSpec { start: 0x2700, end: 0x2775, category: "Stars & Marks", extra_keywords: "dingbat star check cross mark" },
     BlockSpec { start: 0x2600, end: 0x26FF, category: "Stars & Marks", extra_keywords: "misc symbol weather music chess" },
     // Shapes & Block Elements
     BlockSpec { start: 0x25A0, end: 0x25FF, category: "Shapes & Blocks", extra_keywords: "shape geometry square rectangle circle triangle diamond" },
@@ -203,8 +258,9 @@ const GENERAL_BLOCKS: &[BlockSpec] = &[
     // Technical & Keyboard
     BlockSpec { start: 0x2300, end: 0x23FF, category: "Technical & Keyboard", extra_keywords: "technical keyboard symbol control" },
     BlockSpec { start: 0x2400, end: 0x2426, category: "Technical & Keyboard", extra_keywords: "control picture ascii key" },
-    // Enclosed & Circled
+    // Enclosed & Circled (including Dingbat negative circled digits ❶–❿)
     BlockSpec { start: 0x2460, end: 0x24FF, category: "Enclosed & Circled", extra_keywords: "circled enclosed number letter" },
+    BlockSpec { start: 0x2776, end: 0x2793, category: "Enclosed & Circled", extra_keywords: "circled number dingbat" },
 ];
 
 const MATH_PRIORITY: &[PrioritySpec] = &[
@@ -346,16 +402,17 @@ const MATH_BLOCKS: &[BlockSpec] = &[
     BlockSpec { start: 0x0391, end: 0x03C9, category: "Greek", extra_keywords: "greek letter" },
     BlockSpec { start: 0x03D0, end: 0x03D6, category: "Greek", extra_keywords: "greek variant symbol" },
     BlockSpec { start: 0x03F0, end: 0x03F5, category: "Greek", extra_keywords: "greek variant symbol" },
-    // Mathematical Operators (split semantically into Logic/Sets, Relations, Calculus, Operators)
+    // Mathematical Operators (split semantically)
     BlockSpec { start: 0x2200, end: 0x220F, category: "Logic & Sets", extra_keywords: "logic set quantifier" },
     BlockSpec { start: 0x2210, end: 0x2226, category: "Operators", extra_keywords: "math operator arithmetic" },
     BlockSpec { start: 0x2227, end: 0x2233, category: "Calculus & Letterlike", extra_keywords: "integral calculus logic" },
     BlockSpec { start: 0x2234, end: 0x228B, category: "Relations", extra_keywords: "relation compare equal subset" },
     BlockSpec { start: 0x228C, end: 0x22FF, category: "Operators", extra_keywords: "math operator set logic" },
-    // Letterlike Symbols (ℝ, ℂ, ℕ, ℤ, ℚ, ℏ, ℓ, ℵ, etc.)
+    // Letterlike math/science symbols (excluding commercial marks ™ ℠ № ℡ which belong in Symbols)
     BlockSpec { start: 0x2100, end: 0x214F, category: "Calculus & Letterlike", extra_keywords: "letterlike math constant" },
-    // Arrows + Supplemental Arrows-A & B
+    // Arrows + Dingbat Arrows + Supplemental Arrows-A & B
     BlockSpec { start: 0x2190, end: 0x21FF, category: "Arrows", extra_keywords: "arrow direction" },
+    BlockSpec { start: 0x2794, end: 0x27BE, category: "Arrows", extra_keywords: "arrow dingbat pointer" },
     BlockSpec { start: 0x27F0, end: 0x27FF, category: "Arrows", extra_keywords: "long arrow" },
     BlockSpec { start: 0x2900, end: 0x297F, category: "Arrows", extra_keywords: "supplemental arrow" },
     // Miscellaneous Mathematical Symbols-A & B (brackets, angles, geometry)
@@ -368,12 +425,270 @@ const MATH_BLOCKS: &[BlockSpec] = &[
     BlockSpec { start: 0x2150, end: 0x218B, category: "Scripts & Fractions", extra_keywords: "fraction roman numeral" },
 ];
 
+// --- CLDR Multi-Language Annotation Storage ---
+
+pub fn cldr_dir() -> PathBuf {
+    app_data_dir().join("cldr")
+}
+
+pub fn is_symbol_lang_installed(code: &str) -> bool {
+    if code == "en" {
+        return true;
+    }
+    cldr_dir().join(format!("{code}.json.gz")).exists()
+}
+
+pub fn symbol_lang_size_bytes(code: &str) -> Option<u64> {
+    if code == "en" {
+        return Some(CLDR_EN_GZ.len() as u64);
+    }
+    fs::metadata(cldr_dir().join(format!("{code}.json.gz")))
+        .ok()
+        .map(|m| m.len())
+}
+
+pub fn list_installed_symbol_langs() -> Vec<String> {
+    let mut out = vec!["en".to_string()];
+    if let Ok(entries) = fs::read_dir(cldr_dir()) {
+        let mut extras: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json.gz").map(str::to_string)
+            })
+            .filter(|c| c != "en")
+            .collect();
+        extras.sort();
+        out.extend(extras);
+    }
+    out
+}
+
+fn strip_variation_selectors(s: &str) -> String {
+    s.chars()
+        .filter(|&c| c != '\u{FE0F}' && c != '\u{FE0E}')
+        .collect()
+}
+
+fn load_gz_map(bytes: &[u8], out: &mut HashMap<String, Vec<String>>) {
+    let mut dec = GzDecoder::new(bytes);
+    let mut json_str = String::new();
+    if dec.read_to_string(&mut json_str).is_err() {
+        return;
+    }
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, Vec<String>>>(&json_str) else {
+        return;
+    };
+    for (glyph, kws) in parsed {
+        let key = strip_variation_selectors(&glyph);
+        let entry = out.entry(key).or_default();
+        for kw in kws {
+            let trimmed = kw.trim();
+            if !trimmed.is_empty() && !entry.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                entry.push(trimmed.to_string());
+            }
+        }
+    }
+}
+
+fn build_cldr_index() -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(4096);
+    load_gz_map(CLDR_EN_GZ, &mut map);
+
+    if let Ok(entries) = fs::read_dir(cldr_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.ends_with(".json.gz"))
+                .unwrap_or(false)
+            {
+                if let Ok(bytes) = fs::read(&path) {
+                    load_gz_map(&bytes, &mut map);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn cldr_index() -> &'static RwLock<HashMap<String, Vec<String>>> {
+    static INDEX: OnceLock<RwLock<HashMap<String, Vec<String>>>> = OnceLock::new();
+    INDEX.get_or_init(|| RwLock::new(build_cldr_index()))
+}
+
+/// Reloads the in-memory CLDR multi-language keyword index after downloading or deleting a pack.
+pub fn reload_cldr_annotations() {
+    let fresh = build_cldr_index();
+    if let Ok(mut guard) = cldr_index().write() {
+        *guard = fresh;
+    }
+}
+
+/// Downloads an official Unicode CLDR language pack (`annotations.json`, `annotationsDerived.json`,
+/// and `territories.json`) for multi-language emoji & symbol search and caches it compressed on disk.
+pub fn download_symbol_language(code: &str) -> Result<PathBuf> {
+    let code = code.trim();
+    if code.is_empty()
+        || code == "en"
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "Invalid symbol language code: {code}"
+        )));
+    }
+
+    let dir = cldr_dir();
+    fs::create_dir_all(&dir)?;
+
+    let mut merged: HashMap<String, Vec<String>> = HashMap::new();
+    let skin_tones: [char; 5] = ['\u{1F3FB}', '\u{1F3FC}', '\u{1F3FD}', '\u{1F3FE}', '\u{1F3FF}'];
+
+    let fetch_json = |url: &str| -> Result<serde_json::Value> {
+        let resp = ureq::get(url)
+            .timeout(std::time::Duration::from_secs(30))
+            .call()
+            .map_err(|e| CoreError::InvalidInput(format!("Download failed ({url}): {e}")))?;
+        let text = resp
+            .into_string()
+            .map_err(|e| CoreError::InvalidInput(format!("Read failed: {e}")))?;
+        serde_json::from_str(&text)
+            .map_err(|e| CoreError::InvalidInput(format!("Invalid CLDR JSON: {e}")))
+    };
+
+    // 1. Primary CLDR annotations (required)
+    let ann_url = format!("{CLDR_JSON_BASE}/cldr-annotations-full/annotations/{code}/annotations.json");
+    let ann_val = fetch_json(&ann_url)?;
+    if let Some(obj) = ann_val
+        .get("annotations")
+        .and_then(|a| a.get("annotations"))
+        .and_then(|a| a.as_object())
+    {
+        for (glyph, v) in obj {
+            let entry = merged.entry(glyph.clone()).or_default();
+            for field in ["tts", "default"] {
+                if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
+                    for item in arr.iter().filter_map(|x| x.as_str()) {
+                        let s = item.trim();
+                        if !s.is_empty() && !entry.iter().any(|e| e == s) {
+                            entry.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Derived CLDR annotations (flags, keycaps, etc.; best-effort, skip skin tones to keep tiny)
+    let drv_url = format!(
+        "{CLDR_JSON_BASE}/cldr-annotations-derived-full/annotationsDerived/{code}/annotations.json"
+    );
+    if let Ok(drv_val) = fetch_json(&drv_url) {
+        if let Some(obj) = drv_val
+            .get("annotationsDerived")
+            .and_then(|a| a.get("annotations"))
+            .and_then(|a| a.as_object())
+        {
+            for (glyph, v) in obj {
+                if glyph.chars().any(|c| skin_tones.contains(&c)) {
+                    continue;
+                }
+                let entry = merged.entry(glyph.clone()).or_default();
+                for field in ["tts", "default"] {
+                    if let Some(arr) = v.get(field).and_then(|x| x.as_array()) {
+                        for item in arr.iter().filter_map(|x| x.as_str()) {
+                            let s = item.trim();
+                            if !s.is_empty() && !entry.iter().any(|e| e == s) {
+                                entry.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Localized country/territory names for flag emojis (best-effort)
+    let terr_url = format!("{CLDR_JSON_BASE}/cldr-localenames-full/main/{code}/territories.json");
+    if let Ok(terr_val) = fetch_json(&terr_url) {
+        if let Some(obj) = terr_val
+            .get("main")
+            .and_then(|m| m.get(code))
+            .and_then(|m| m.get("localeDisplayNames"))
+            .and_then(|m| m.get("territories"))
+            .and_then(|m| m.as_object())
+        {
+            for (tcode, tname) in obj {
+                let Some(name) = tname.as_str() else {
+                    continue;
+                };
+                let base = tcode.split("-alt-").next().unwrap_or(tcode);
+                if base.len() == 2 && base.chars().all(|c| c.is_ascii_uppercase()) {
+                    let flag: String = base
+                        .bytes()
+                        .filter_map(|b| char::from_u32(0x1F1E6 + (b - b'A') as u32))
+                        .collect();
+                    let entry = merged.entry(flag).or_default();
+                    if !entry.iter().any(|e| e == name) {
+                        entry.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return Err(CoreError::InvalidInput(format!(
+            "No CLDR annotations found for language '{code}'"
+        )));
+    }
+
+    let raw = serde_json::to_vec(&merged)
+        .map_err(|e| CoreError::InvalidInput(format!("Serialize failed: {e}")))?;
+    let dest = dir.join(format!("{code}.json.gz"));
+    let tmp = dir.join(format!(".{code}.json.gz.tmp.{}", Uuid::new_v4()));
+
+    let mut enc = GzEncoder::new(File::create(&tmp)?, Compression::best());
+    enc.write_all(&raw)?;
+    enc.finish()?;
+
+    fs::rename(&tmp, &dest)?;
+    reload_cldr_annotations();
+    tracing::info!(
+        "Installed CLDR symbol language pack '{code}' ({} glyphs) at {}",
+        merged.len(),
+        dest.display()
+    );
+    Ok(dest)
+}
+
+/// Deletes a user-downloaded CLDR symbol language pack from disk and updates the search index.
+pub fn remove_symbol_language(code: &str) -> Result<()> {
+    if code == "en" {
+        return Err(CoreError::InvalidInput(
+            "Built-in English language pack cannot be deleted".into(),
+        ));
+    }
+    let path = cldr_dir().join(format!("{code}.json.gz"));
+    if path.exists() {
+        fs::remove_file(&path)?;
+        tracing::info!("Removed CLDR symbol language pack '{code}'");
+    }
+    reload_cldr_annotations();
+    Ok(())
+}
+
+// --- Unicode Catalog Builders ---
+
 fn is_printable_symbol(ch: char) -> bool {
     if ch.is_control() || ch.is_whitespace() {
         return false;
     }
-    // Skip invisible format / bidi / zero-width characters in General Punctuation
     let cp = ch as u32;
+    // Skip invisible format, bidi, zero-width, and non-math commercial marks handled elsewhere
     if (0x200B..=0x200F).contains(&cp)
         || (0x2028..=0x202F).contains(&cp)
         || (0x2060..=0x206F).contains(&cp)
@@ -381,6 +696,10 @@ fn is_printable_symbol(ch: char) -> bool {
         return false;
     }
     unicode_names2::name(ch).is_some()
+}
+
+fn is_commercial_letterlike(ch: char) -> bool {
+    matches!(ch, '™' | '℠' | '№' | '℡' | '℻' | '℁' | '℀' | '℅' | '℆' | '℞' | '℟' | '℣' | '℗')
 }
 
 fn title_case_unicode_name(raw: &str) -> String {
@@ -411,7 +730,11 @@ fn build_entry(ch: char, category: &str, extra_keywords: &str) -> Option<SymbolE
     let name = title_case_unicode_name(&raw_name);
     let codepoint = format!("U+{:04X}", ch as u32);
     let keywords = if extra_keywords.is_empty() {
-        format!("{} {}", raw_name.to_ascii_lowercase(), codepoint.to_ascii_lowercase())
+        format!(
+            "{} {}",
+            raw_name.to_ascii_lowercase(),
+            codepoint.to_ascii_lowercase()
+        )
     } else {
         format!(
             "{} {} {}",
@@ -430,7 +753,11 @@ fn build_entry(ch: char, category: &str, extra_keywords: &str) -> Option<SymbolE
     })
 }
 
-fn build_catalog(priorities: &[PrioritySpec], blocks: &[BlockSpec]) -> Vec<SymbolEntry> {
+fn build_catalog(
+    priorities: &[PrioritySpec],
+    blocks: &[BlockSpec],
+    skip_commercial_letterlike: bool,
+) -> Vec<SymbolEntry> {
     let mut seen: HashSet<char> = HashSet::new();
     let mut entries = Vec::with_capacity(1200);
 
@@ -447,6 +774,9 @@ fn build_catalog(priorities: &[PrioritySpec], blocks: &[BlockSpec]) -> Vec<Symbo
             let Some(ch) = char::from_u32(cp) else {
                 continue;
             };
+            if skip_commercial_letterlike && is_commercial_letterlike(ch) {
+                continue;
+            }
             if seen.insert(ch) {
                 if let Some(entry) = build_entry(ch, b.category, b.extra_keywords) {
                     entries.push(entry);
@@ -460,12 +790,50 @@ fn build_catalog(priorities: &[PrioritySpec], blocks: &[BlockSpec]) -> Vec<Symbo
 
 fn general_symbols_catalog() -> &'static [SymbolEntry] {
     static CATALOG: OnceLock<Vec<SymbolEntry>> = OnceLock::new();
-    CATALOG.get_or_init(|| build_catalog(GENERAL_PRIORITY, GENERAL_BLOCKS))
+    CATALOG.get_or_init(|| build_catalog(GENERAL_PRIORITY, GENERAL_BLOCKS, false))
 }
 
 fn math_symbols_catalog() -> &'static [SymbolEntry] {
     static CATALOG: OnceLock<Vec<SymbolEntry>> = OnceLock::new();
-    CATALOG.get_or_init(|| build_catalog(MATH_PRIORITY, MATH_BLOCKS))
+    CATALOG.get_or_init(|| build_catalog(MATH_PRIORITY, MATH_BLOCKS, true))
+}
+
+fn emoji_group_name(g: emojis::Group) -> &'static str {
+    match g {
+        emojis::Group::SmileysAndEmotion => "Smileys & Emotion",
+        emojis::Group::PeopleAndBody => "People & Body",
+        emojis::Group::AnimalsAndNature => "Animals & Nature",
+        emojis::Group::FoodAndDrink => "Food & Drink",
+        emojis::Group::TravelAndPlaces => "Travel & Places",
+        emojis::Group::Activities => "Activities",
+        emojis::Group::Objects => "Objects",
+        emojis::Group::Symbols => "Symbols",
+        emojis::Group::Flags => "Flags",
+    }
+}
+
+fn emoji_catalog() -> &'static [SymbolEntry] {
+    static CATALOG: OnceLock<Vec<SymbolEntry>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        emojis::iter()
+            .map(|e| {
+                let codepoint = e
+                    .as_str()
+                    .chars()
+                    .next()
+                    .map(|c| format!("U+{:04X}", c as u32))
+                    .unwrap_or_default();
+                SymbolEntry {
+                    glyph: e.as_str().to_string(),
+                    name: e.name().to_string(),
+                    category: emoji_group_name(e.group()).to_string(),
+                    keywords: e.shortcode().unwrap_or("").to_string(),
+                    codepoint,
+                    is_emoji: true,
+                }
+            })
+            .collect()
+    })
 }
 
 fn glyph_lookup_map() -> &'static HashMap<String, SymbolEntry> {
@@ -483,109 +851,208 @@ fn glyph_lookup_map() -> &'static HashMap<String, SymbolEntry> {
     })
 }
 
-fn matches_query(entry: &SymbolEntry, tokens: &[&str], raw_q: &str) -> bool {
-    if raw_q.is_empty() {
-        return true;
-    }
+// --- Ranked Fuzzy Search Engine (CLDR + nucleo-matcher) ---
+
+fn score_entry(
+    entry: &SymbolEntry,
+    cldr_kws: Option<&Vec<String>>,
+    raw_q: &str,
+    q_lc: &str,
+    tokens: &[&str],
+    pattern: &Pattern,
+    matcher: &mut Matcher,
+    buf: &mut Vec<char>,
+) -> Option<u32> {
     if entry.glyph == raw_q {
-        return true;
+        return Some(200_000);
     }
-    let name_lc = entry.name.to_ascii_lowercase();
-    let kw_lc = entry.keywords.to_ascii_lowercase();
-    let cp_lc = entry.codepoint.to_ascii_lowercase();
-    tokens
-        .iter()
-        .all(|t| name_lc.contains(t) || kw_lc.contains(t) || cp_lc.contains(t))
+
+    let name_lc = entry.name.to_lowercase();
+    let kw_lc = entry.keywords.to_lowercase();
+    let cp_lc = entry.codepoint.to_lowercase();
+
+    // Tier 1: Exact match on name, shortcode, codepoint, or any CLDR keyword/synonym
+    if name_lc == q_lc || (!kw_lc.is_empty() && kw_lc == q_lc) || cp_lc == q_lc {
+        return Some(150_000);
+    }
+    if let Some(cldr) = cldr_kws {
+        for kw in cldr {
+            if kw.to_lowercase() == q_lc {
+                return Some(140_000);
+            }
+        }
+    }
+
+    // Build combined searchable text (name + local keywords + CLDR multi-language keywords)
+    let mut combined = String::with_capacity(
+        name_lc.len() + kw_lc.len() + cp_lc.len() + 64,
+    );
+    combined.push_str(&name_lc);
+    if !kw_lc.is_empty() {
+        combined.push(' ');
+        combined.push_str(&kw_lc);
+    }
+    if !cp_lc.is_empty() {
+        combined.push(' ');
+        combined.push_str(&cp_lc);
+    }
+    if let Some(cldr) = cldr_kws {
+        for kw in cldr {
+            combined.push(' ');
+            combined.push_str(&kw.to_lowercase());
+        }
+    }
+
+    // Tier 2: Every query token matches as a word prefix (e.g. "amer" -> "america", "em d" -> "em dash")
+    let all_word_prefix = tokens.iter().all(|tok| {
+        combined
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.starts_with(tok))
+    });
+    if all_word_prefix {
+        // Bonus if name itself starts with the query
+        let bonus = if name_lc.starts_with(q_lc) { 10_000 } else { 0 };
+        return Some(80_000 + bonus);
+    }
+
+    // Tier 3: Every query token is a substring
+    if tokens.iter().all(|tok| combined.contains(tok)) {
+        let bonus = if name_lc.contains(q_lc) { 5_000 } else { 0 };
+        return Some(50_000 + bonus);
+    }
+
+    // Tier 4: Fuzzy match via nucleo-matcher (typo tolerance for queries >= 3 chars)
+    if q_lc.chars().count() >= 3 {
+        buf.clear();
+        let hay = Utf32Str::new(&combined, buf);
+        if let Some(fuzzy) = pattern.score(hay, matcher) {
+            // Require a strong fuzzy match so unrelated glyphs don't clutter results
+            if fuzzy >= 45 {
+                return Some(fuzzy.min(29_999));
+            }
+        }
+    }
+
+    None
 }
 
-fn search_catalog(catalog: &[SymbolEntry], query: &str, category: &str) -> Vec<SymbolEntry> {
+fn search_catalog_ranked(
+    catalog: &[SymbolEntry],
+    query: &str,
+    category: &str,
+    limit: usize,
+) -> Vec<SymbolEntry> {
     let raw_q = query.trim();
-    let q_lc = raw_q.to_ascii_lowercase();
-    let tokens: Vec<&str> = q_lc.split_whitespace().collect();
+    if raw_q.is_empty() {
+        return catalog
+            .iter()
+            .filter(|e| category == "All" || e.category == category)
+            .take(limit)
+            .cloned()
+            .collect();
+    }
 
-    catalog
-        .iter()
-        .filter(|e| category == "All" || e.category == category)
-        .filter(|e| matches_query(e, &tokens, raw_q))
-        .cloned()
+    let q_lc = raw_q.to_lowercase();
+    let tokens: Vec<&str> = q_lc.split_whitespace().collect();
+    let pattern = Pattern::parse(&q_lc, CaseMatching::Ignore, Normalization::Smart);
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut buf: Vec<char> = Vec::with_capacity(128);
+
+    let cldr_guard = cldr_index().read().ok();
+    let mut scored: Vec<(u32, usize, &SymbolEntry)> = Vec::new();
+
+    for (idx, entry) in catalog.iter().enumerate() {
+        if category != "All" && entry.category != category {
+            continue;
+        }
+        let cldr_kws = cldr_guard.as_ref().and_then(|map| {
+            map.get(&entry.glyph)
+                .or_else(|| map.get(&strip_variation_selectors(&entry.glyph)))
+        });
+        if let Some(score) = score_entry(
+            entry,
+            cldr_kws,
+            raw_q,
+            &q_lc,
+            &tokens,
+            &pattern,
+            &mut matcher,
+            &mut buf,
+        ) {
+            scored.push((score, idx, entry));
+        }
+    }
+
+    // Sort highest score first; preserve curated order on ties
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, e)| e.clone())
         .collect()
 }
 
-fn emoji_group_name(g: emojis::Group) -> &'static str {
-    match g {
-        emojis::Group::SmileysAndEmotion => "Smileys & Emotion",
-        emojis::Group::PeopleAndBody => "People & Body",
-        emojis::Group::AnimalsAndNature => "Animals & Nature",
-        emojis::Group::FoodAndDrink => "Food & Drink",
-        emojis::Group::TravelAndPlaces => "Travel & Places",
-        emojis::Group::Activities => "Activities",
-        emojis::Group::Objects => "Objects",
-        emojis::Group::Symbols => "Symbols",
-        emojis::Group::Flags => "Flags",
-    }
-}
-
 pub fn search_emojis(query: &str, category: &str, limit: usize) -> Vec<SymbolEntry> {
-    let q = query.trim().to_ascii_lowercase();
-    let mut out = Vec::new();
-    for e in emojis::iter() {
-        let cat = emoji_group_name(e.group());
-        if category != "All" && cat != category {
-            continue;
-        }
-        let name = e.name();
-        let shortcode = e.shortcode().unwrap_or("");
-        if !q.is_empty() {
-            let matches_name = name.to_ascii_lowercase().contains(&q);
-            let matches_sc = shortcode.to_ascii_lowercase().contains(&q);
-            let matches_glyph = e.as_str() == q;
-            if !matches_name && !matches_sc && !matches_glyph {
-                continue;
-            }
-        }
-        let codepoint = e
-            .as_str()
-            .chars()
-            .next()
-            .map(|c| format!("U+{:04X}", c as u32))
-            .unwrap_or_default();
-        out.push(SymbolEntry {
-            glyph: e.as_str().to_string(),
-            name: name.to_string(),
-            category: cat.to_string(),
-            keywords: shortcode.to_string(),
-            codepoint,
-            is_emoji: true,
-        });
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
+    search_catalog_ranked(emoji_catalog(), query, category, limit)
 }
 
 pub fn search_general_symbols(query: &str, category: &str) -> Vec<SymbolEntry> {
-    search_catalog(general_symbols_catalog(), query, category)
+    search_catalog_ranked(general_symbols_catalog(), query, category, usize::MAX)
 }
 
 pub fn search_math_symbols(query: &str, category: &str) -> Vec<SymbolEntry> {
-    search_catalog(math_symbols_catalog(), query, category)
+    search_catalog_ranked(math_symbols_catalog(), query, category, usize::MAX)
 }
 
-/// Searches across General Symbols, Math Symbols, and Emojis (used as a smart cross-tab fallback).
-pub fn search_all_symbols(query: &str, emoji_limit: usize) -> Vec<SymbolEntry> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    for entry in search_general_symbols(query, "All")
-        .into_iter()
-        .chain(search_math_symbols(query, "All"))
-        .chain(search_emojis(query, "All", emoji_limit))
+/// Searches across General Symbols, Math Symbols, and Emojis with unified relevance ranking.
+pub fn search_all_symbols(query: &str, limit: usize) -> Vec<SymbolEntry> {
+    let raw_q = query.trim();
+    if raw_q.is_empty() {
+        return Vec::new();
+    }
+    let q_lc = raw_q.to_lowercase();
+    let tokens: Vec<&str> = q_lc.split_whitespace().collect();
+    let pattern = Pattern::parse(&q_lc, CaseMatching::Ignore, Normalization::Smart);
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut buf: Vec<char> = Vec::with_capacity(128);
+
+    let cldr_guard = cldr_index().read().ok();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut scored: Vec<(u32, usize, &SymbolEntry)> = Vec::new();
+
+    for (idx, entry) in general_symbols_catalog()
+        .iter()
+        .chain(math_symbols_catalog().iter())
+        .chain(emoji_catalog().iter())
+        .enumerate()
     {
-        if seen.insert(entry.glyph.clone()) {
-            out.push(entry);
+        if !seen.insert(entry.glyph.as_str()) {
+            continue;
+        }
+        let cldr_kws = cldr_guard.as_ref().and_then(|map| {
+            map.get(&entry.glyph)
+                .or_else(|| map.get(&strip_variation_selectors(&entry.glyph)))
+        });
+        if let Some(score) = score_entry(
+            entry,
+            cldr_kws,
+            raw_q,
+            &q_lc,
+            &tokens,
+            &pattern,
+            &mut matcher,
+            &mut buf,
+        ) {
+            scored.push((score, idx, entry));
         }
     }
-    out
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, e)| e.clone())
+        .collect()
 }
 
 /// Looks up the full metadata (name, category, Unicode codepoint) for any glyph (used by Recent tab).

@@ -347,6 +347,30 @@ mod tests {
         let emojis = search_emojis("fire", "All", 20);
         assert!(emojis.iter().any(|s| s.glyph == "🔥"));
 
+        // CLDR synonym & flag alias search
+        let usa = search_emojis("USA", "All", 10);
+        assert_eq!(usa.first().map(|s| s.glyph.as_str()), Some("🇺🇸"));
+        let america = search_emojis("America", "All", 10);
+        assert!(america.iter().take(5).any(|s| s.glyph == "🇺🇸"));
+        let uk = search_emojis("Britain", "All", 10);
+        assert_eq!(uk.first().map(|s| s.glyph.as_str()), Some("🇬🇧"));
+        let happy = search_emojis("happy", "All", 20);
+        assert!(happy.iter().any(|s| s.glyph == "😀"));
+
+        // Fuzzy typo tolerance via nucleo-matcher
+        let fuzzy_math = search_math_symbols("intgral", "All");
+        assert!(fuzzy_math.iter().any(|s| s.glyph == "∫"));
+        let fuzzy_rect = search_general_symbols("rectngle", "All");
+        assert!(fuzzy_rect.iter().any(|s| s.glyph == "▬"));
+
+        // Tab & category grouping hygiene
+        let math_letterlike = search_math_symbols("", "Calculus & Letterlike");
+        assert!(!math_letterlike.iter().any(|s| s.glyph == "™"));
+        let dashes_only = search_general_symbols("", "Dashes & Lines");
+        assert!(!dashes_only.iter().any(|s| s.glyph == "“"));
+        let circled = search_general_symbols("", "Enclosed & Circled");
+        assert!(circled.iter().any(|s| s.glyph == "❶"));
+
         let key = SecretCipher::generate_key_bytes();
         let db = Database::open_in_memory(&key).unwrap();
         let col = db.create_collection("Work", "#38bdf8").unwrap();

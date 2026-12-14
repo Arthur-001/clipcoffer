@@ -702,18 +702,32 @@ fn main() -> anyhow::Result<()> {
                     shelf.hide_all();
                 }
                 if let Some(main) = main_ctrl.borrow().as_ref() {
-                    main.show_and_focus();
+                    main.show_and_focus_from_launcher();
                 }
             } else {
                 if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
                     shelf.hide_all();
                 }
                 if let Some(main) = main_ctrl.borrow().as_ref() {
-                    main.show_and_focus();
+                    main.show_and_focus_from_launcher();
                 }
             }
 
             0
+        });
+    }
+
+    // Handle direct D-Bus `org.freedesktop.Application.Activate` (e.g. clicking ClipCoffer in Ubuntu App Menu / Dock)
+    {
+        let main_ctrl = main_ctrl.clone();
+        let shelf_ctrl = shelf_ctrl.clone();
+        app.connect_activate(move |_| {
+            if let Some(shelf) = shelf_ctrl.borrow().as_ref() {
+                shelf.hide_all();
+            }
+            if let Some(main) = main_ctrl.borrow().as_ref() {
+                main.show_and_focus_from_launcher();
+            }
         });
     }
 

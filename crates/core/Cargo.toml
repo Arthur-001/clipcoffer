@@ -29,6 +29,7 @@ url.workspace = true
 percent-encoding.workspace = true
 nucleo-matcher.workspace = true
 emojis.workspace = true
+unicode_names2.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

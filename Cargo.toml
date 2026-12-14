@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.9"
+version = "1.0.10"
 edition = "2021"
 authors = ["ClipCoffer Contributors"]
 license = "MIT"
@@ -47,6 +47,7 @@ percent-encoding = "2"
 nucleo-matcher = "0.3"
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }
 emojis = "0.6"
+unicode_names2 = "1"
 evdev = "0.12"
 
 [profile.release]

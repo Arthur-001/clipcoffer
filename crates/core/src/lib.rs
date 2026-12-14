@@ -317,10 +317,33 @@ mod tests {
 
     #[test]
     fn symbols_and_collections_and_recent_persistence() {
-        use crate::symbols::{search_emojis, search_math_symbols};
+        use crate::symbols::{
+            lookup_symbol_entry, search_all_symbols, search_emojis, search_general_symbols,
+            search_math_symbols,
+        };
 
         let math = search_math_symbols("integral", "All");
         assert!(math.iter().any(|s| s.glyph == "∫"));
+        assert!(search_math_symbols("", "All").len() > 800);
+
+        let all_general = search_general_symbols("", "All");
+        assert!(all_general.len() > 800);
+        let dashes = search_general_symbols("long hyphen", "All");
+        assert!(dashes.iter().any(|s| s.glyph == "—"));
+        let underlines = search_general_symbols("long underline", "All");
+        assert!(underlines.iter().any(|s| s.glyph == "＿"));
+        let stars = search_general_symbols("star", "Stars & Marks");
+        assert!(stars.iter().any(|s| s.glyph == "★"));
+        let rects = search_general_symbols("rectangle", "Shapes & Blocks");
+        assert!(rects.iter().any(|s| s.glyph == "▬"));
+
+        let em = lookup_symbol_entry("—", "math");
+        assert_eq!(em.codepoint, "U+2014");
+        assert!(em.name.contains("Em Dash"));
+
+        let cross = search_all_symbols("em dash", 20);
+        assert!(cross.iter().any(|s| s.glyph == "—"));
+
         let emojis = search_emojis("fire", "All", 20);
         assert!(emojis.iter().any(|s| s.glyph == "🔥"));
 

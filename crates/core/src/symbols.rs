@@ -1,9 +1,13 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
 #[derive(Debug, Clone)]
 pub struct SymbolEntry {
     pub glyph: String,
     pub name: String,
     pub category: String,
     pub keywords: String,
+    pub codepoint: String,
     pub is_emoji: bool,
 }
 
@@ -20,257 +24,492 @@ pub const EMOJI_CATEGORIES: &[&str] = &[
     "Flags",
 ];
 
+pub const SYMBOL_CATEGORIES: &[&str] = &[
+    "All",
+    "Dashes & Lines",
+    "Stars & Marks",
+    "Shapes & Blocks",
+    "Punctuation & Quotes",
+    "Box Drawing",
+    "Currency",
+    "Technical & Keyboard",
+    "Enclosed & Circled",
+];
+
 pub const MATH_CATEGORIES: &[&str] = &[
     "All",
     "Operators",
     "Relations",
     "Greek",
-    "Calculus",
+    "Calculus & Letterlike",
     "Logic & Sets",
     "Geometry & Brackets",
     "Arrows",
-    "Superscripts & Fractions",
+    "Scripts & Fractions",
 ];
 
-struct StaticMath {
-    glyph: &'static str,
-    name: &'static str,
+/// Curated priority entries with friendly everyday search aliases so the most useful
+/// symbols always appear at the top of their category before the full Unicode block expansion.
+struct PrioritySpec {
+    ch: char,
     category: &'static str,
-    keywords: &'static str,
+    aliases: &'static str,
 }
 
-const MATH_SYMBOLS: &[StaticMath] = &[
-    // Operators
-    StaticMath { glyph: "±", name: "Plus-Minus", category: "Operators", keywords: "plus minus pm" },
-    StaticMath { glyph: "∓", name: "Minus-Plus", category: "Operators", keywords: "minus plus mp" },
-    StaticMath { glyph: "−", name: "Minus Sign", category: "Operators", keywords: "minus subtract" },
-    StaticMath { glyph: "×", name: "Multiplication", category: "Operators", keywords: "times multiply cross" },
-    StaticMath { glyph: "÷", name: "Division", category: "Operators", keywords: "divide obelus" },
-    StaticMath { glyph: "·", name: "Middle Dot", category: "Operators", keywords: "dot product multiply" },
-    StaticMath { glyph: "∗", name: "Asterisk Operator", category: "Operators", keywords: "convolution star asterisk" },
-    StaticMath { glyph: "∘", name: "Ring Operator (Composition)", category: "Operators", keywords: "compose composition ring circle" },
-    StaticMath { glyph: "∙", name: "Bullet Operator", category: "Operators", keywords: "bullet dot" },
-    StaticMath { glyph: "⊕", name: "Direct Sum / XOR", category: "Operators", keywords: "oplus direct sum xor" },
-    StaticMath { glyph: "⊖", name: "Circled Minus", category: "Operators", keywords: "ominus circled minus" },
-    StaticMath { glyph: "⊗", name: "Tensor Product", category: "Operators", keywords: "otimes tensor product" },
-    StaticMath { glyph: "⊘", name: "Circled Division Slash", category: "Operators", keywords: "oslash circled divide" },
-    StaticMath { glyph: "⊙", name: "Circled Dot Operator", category: "Operators", keywords: "odot hadamard product" },
-    StaticMath { glyph: "√", name: "Square Root", category: "Operators", keywords: "sqrt square root radical" },
-    StaticMath { glyph: "∛", name: "Cube Root", category: "Operators", keywords: "cube root cbrt" },
-    StaticMath { glyph: "∜", name: "Fourth Root", category: "Operators", keywords: "fourth root" },
-    StaticMath { glyph: "∞", name: "Infinity", category: "Operators", keywords: "infinity inf endless" },
-    StaticMath { glyph: "°", name: "Degree", category: "Operators", keywords: "degree angle celsius fahrenheit" },
-    StaticMath { glyph: "‰", name: "Per Mille", category: "Operators", keywords: "permille thousand" },
-    StaticMath { glyph: "‱", name: "Basis Point (Per Ten Thousand)", category: "Operators", keywords: "basis point permyriad" },
-    StaticMath { glyph: "′", name: "Prime", category: "Operators", keywords: "prime derivative feet minutes" },
-    StaticMath { glyph: "″", name: "Double Prime", category: "Operators", keywords: "double prime inches seconds" },
-    StaticMath { glyph: "‴", name: "Triple Prime", category: "Operators", keywords: "triple prime third derivative" },
-    StaticMath { glyph: "‖", name: "Double Vertical Line (Norm)", category: "Operators", keywords: "norm parallel double bar" },
-    StaticMath { glyph: "‼", name: "Double Factorial", category: "Operators", keywords: "double factorial" },
-    // Relations
-    StaticMath { glyph: "≠", name: "Not Equal", category: "Relations", keywords: "not equal neq !=" },
-    StaticMath { glyph: "≈", name: "Approximately Equal", category: "Relations", keywords: "approx roughly about" },
-    StaticMath { glyph: "≉", name: "Not Almost Equal", category: "Relations", keywords: "not approx" },
-    StaticMath { glyph: "≃", name: "Asymptotically Equal", category: "Relations", keywords: "simeq asymptotic" },
-    StaticMath { glyph: "≅", name: "Congruent / Isomorphic", category: "Relations", keywords: "congruent isomorphic cong" },
-    StaticMath { glyph: "≇", name: "Neither Approximately Nor Equal", category: "Relations", keywords: "not congruent" },
-    StaticMath { glyph: "≡", name: "Identical / Congruent", category: "Relations", keywords: "equivalent congruent mod" },
-    StaticMath { glyph: "≢", name: "Not Identical", category: "Relations", keywords: "not equivalent" },
-    StaticMath { glyph: "≔", name: "Colon Equals (Defined As)", category: "Relations", keywords: "define assignment colon equals" },
-    StaticMath { glyph: "≕", name: "Equals Colon", category: "Relations", keywords: "equals colon" },
-    StaticMath { glyph: "≜", name: "Delta Equal To (Defined As)", category: "Relations", keywords: "triangle equal defined as" },
-    StaticMath { glyph: "≤", name: "Less Than or Equal", category: "Relations", keywords: "leq <= less equal" },
-    StaticMath { glyph: "≥", name: "Greater Than or Equal", category: "Relations", keywords: "geq >= greater equal" },
-    StaticMath { glyph: "≪", name: "Much Less Than", category: "Relations", keywords: "much less" },
-    StaticMath { glyph: "≫", name: "Much Greater Than", category: "Relations", keywords: "much greater" },
-    StaticMath { glyph: "≺", name: "Precedes", category: "Relations", keywords: "precedes order" },
-    StaticMath { glyph: "≻", name: "Succeeds", category: "Relations", keywords: "succeeds order" },
-    StaticMath { glyph: "≼", name: "Precedes or Equal", category: "Relations", keywords: "precedes equal" },
-    StaticMath { glyph: "≽", name: "Succeeds or Equal", category: "Relations", keywords: "succeeds equal" },
-    StaticMath { glyph: "∼", name: "Tilde Operator (Similar)", category: "Relations", keywords: "similar distributed tilde" },
-    StaticMath { glyph: "∝", name: "Proportional To", category: "Relations", keywords: "proportional" },
-    StaticMath { glyph: "⊥", name: "Perpendicular / Orthogonal", category: "Relations", keywords: "perpendicular orthogonal bottom" },
-    StaticMath { glyph: "∥", name: "Parallel To", category: "Relations", keywords: "parallel" },
-    StaticMath { glyph: "∦", name: "Not Parallel To", category: "Relations", keywords: "not parallel" },
-    StaticMath { glyph: "⊢", name: "Right Tack (Proves)", category: "Relations", keywords: "turnstile proves derives" },
-    StaticMath { glyph: "⊨", name: "Models (Entails)", category: "Relations", keywords: "models entails true" },
-    // Greek
-    StaticMath { glyph: "α", name: "Alpha", category: "Greek", keywords: "alpha greek" },
-    StaticMath { glyph: "β", name: "Beta", category: "Greek", keywords: "beta greek" },
-    StaticMath { glyph: "γ", name: "Gamma", category: "Greek", keywords: "gamma greek" },
-    StaticMath { glyph: "δ", name: "Delta (lower)", category: "Greek", keywords: "delta greek" },
-    StaticMath { glyph: "ε", name: "Epsilon", category: "Greek", keywords: "epsilon greek" },
-    StaticMath { glyph: "ϵ", name: "Lunate Epsilon", category: "Greek", keywords: "varepsilon epsilon greek" },
-    StaticMath { glyph: "ζ", name: "Zeta", category: "Greek", keywords: "zeta greek" },
-    StaticMath { glyph: "η", name: "Eta", category: "Greek", keywords: "eta greek" },
-    StaticMath { glyph: "θ", name: "Theta", category: "Greek", keywords: "theta angle greek" },
-    StaticMath { glyph: "ϑ", name: "Theta Symbol (vartheta)", category: "Greek", keywords: "vartheta theta greek" },
-    StaticMath { glyph: "ι", name: "Iota", category: "Greek", keywords: "iota greek" },
-    StaticMath { glyph: "κ", name: "Kappa", category: "Greek", keywords: "kappa greek" },
-    StaticMath { glyph: "λ", name: "Lambda", category: "Greek", keywords: "lambda wavelength greek" },
-    StaticMath { glyph: "μ", name: "Mu", category: "Greek", keywords: "mu micro mean greek" },
-    StaticMath { glyph: "ν", name: "Nu", category: "Greek", keywords: "nu frequency greek" },
-    StaticMath { glyph: "ξ", name: "Xi", category: "Greek", keywords: "xi greek" },
-    StaticMath { glyph: "π", name: "Pi", category: "Greek", keywords: "pi 3.14 circle greek" },
-    StaticMath { glyph: "ϖ", name: "Pi Symbol (varpi)", category: "Greek", keywords: "varpi pi greek" },
-    StaticMath { glyph: "ρ", name: "Rho", category: "Greek", keywords: "rho density greek" },
-    StaticMath { glyph: "ϱ", name: "Rho Symbol (varrho)", category: "Greek", keywords: "varrho rho greek" },
-    StaticMath { glyph: "σ", name: "Sigma (lower)", category: "Greek", keywords: "sigma std dev greek" },
-    StaticMath { glyph: "ς", name: "Final Sigma", category: "Greek", keywords: "varsigma sigma greek" },
-    StaticMath { glyph: "τ", name: "Tau", category: "Greek", keywords: "tau torque greek" },
-    StaticMath { glyph: "υ", name: "Upsilon", category: "Greek", keywords: "upsilon greek" },
-    StaticMath { glyph: "φ", name: "Phi", category: "Greek", keywords: "phi golden ratio greek" },
-    StaticMath { glyph: "ϕ", name: "Phi Symbol (varphi)", category: "Greek", keywords: "varphi phi greek" },
-    StaticMath { glyph: "χ", name: "Chi", category: "Greek", keywords: "chi squared greek" },
-    StaticMath { glyph: "ψ", name: "Psi", category: "Greek", keywords: "psi wave greek" },
-    StaticMath { glyph: "ω", name: "Omega (lower)", category: "Greek", keywords: "omega angular greek" },
-    StaticMath { glyph: "Γ", name: "Gamma (upper)", category: "Greek", keywords: "capital gamma greek" },
-    StaticMath { glyph: "Δ", name: "Delta (upper)", category: "Greek", keywords: "capital delta change difference greek" },
-    StaticMath { glyph: "Θ", name: "Theta (upper)", category: "Greek", keywords: "capital theta big theta greek" },
-    StaticMath { glyph: "Λ", name: "Lambda (upper)", category: "Greek", keywords: "capital lambda greek" },
-    StaticMath { glyph: "Ξ", name: "Xi (upper)", category: "Greek", keywords: "capital xi greek" },
-    StaticMath { glyph: "Π", name: "Pi (upper)", category: "Greek", keywords: "capital pi product greek" },
-    StaticMath { glyph: "Σ", name: "Sigma (upper)", category: "Greek", keywords: "capital sigma sum greek" },
-    StaticMath { glyph: "Υ", name: "Upsilon (upper)", category: "Greek", keywords: "capital upsilon greek" },
-    StaticMath { glyph: "Φ", name: "Phi (upper)", category: "Greek", keywords: "capital phi flux greek" },
-    StaticMath { glyph: "Ψ", name: "Psi (upper)", category: "Greek", keywords: "capital psi greek" },
-    StaticMath { glyph: "Ω", name: "Omega (upper)", category: "Greek", keywords: "capital omega ohm resistance greek" },
-    // Calculus
-    StaticMath { glyph: "∂", name: "Partial Derivative", category: "Calculus", keywords: "partial derivative del" },
-    StaticMath { glyph: "∇", name: "Nabla / Gradient", category: "Calculus", keywords: "nabla gradient divergence curl del" },
-    StaticMath { glyph: "∆", name: "Increment (Laplace)", category: "Calculus", keywords: "increment laplacian delta" },
-    StaticMath { glyph: "∫", name: "Integral", category: "Calculus", keywords: "integral integrate calculus" },
-    StaticMath { glyph: "∬", name: "Double Integral", category: "Calculus", keywords: "double integral surface" },
-    StaticMath { glyph: "∭", name: "Triple Integral", category: "Calculus", keywords: "triple integral volume" },
-    StaticMath { glyph: "∮", name: "Contour Integral", category: "Calculus", keywords: "contour closed integral" },
-    StaticMath { glyph: "∯", name: "Surface Integral", category: "Calculus", keywords: "surface closed integral" },
-    StaticMath { glyph: "∰", name: "Volume Integral", category: "Calculus", keywords: "volume closed integral" },
-    StaticMath { glyph: "∑", name: "Summation", category: "Calculus", keywords: "sum summation sigma series" },
-    StaticMath { glyph: "∏", name: "N-ary Product", category: "Calculus", keywords: "product pi series" },
-    StaticMath { glyph: "∐", name: "N-ary Coproduct", category: "Calculus", keywords: "coproduct" },
-    StaticMath { glyph: "ℏ", name: "Reduced Planck Constant (hbar)", category: "Calculus", keywords: "hbar planck quantum" },
-    StaticMath { glyph: "ℓ", name: "Script Small L", category: "Calculus", keywords: "ell length liters" },
-    StaticMath { glyph: "℘", name: "Weierstrass Elliptic P", category: "Calculus", keywords: "power set weierstrass" },
-    StaticMath { glyph: "ℜ", name: "Real Part", category: "Calculus", keywords: "real part complex Re" },
-    StaticMath { glyph: "ℑ", name: "Imaginary Part", category: "Calculus", keywords: "imaginary part complex Im" },
-    StaticMath { glyph: "ℵ", name: "Aleph (Cardinality)", category: "Calculus", keywords: "aleph null infinity cardinality" },
-    StaticMath { glyph: "ⅆ", name: "Differential d", category: "Calculus", keywords: "differential dx" },
-    // Logic & Sets
-    StaticMath { glyph: "∈", name: "Element Of", category: "Logic & Sets", keywords: "in element member set" },
-    StaticMath { glyph: "∉", name: "Not an Element Of", category: "Logic & Sets", keywords: "not in element set" },
-    StaticMath { glyph: "∋", name: "Contains as Member", category: "Logic & Sets", keywords: "contains member" },
-    StaticMath { glyph: "∌", name: "Does Not Contain as Member", category: "Logic & Sets", keywords: "not contains" },
-    StaticMath { glyph: "∅", name: "Empty Set", category: "Logic & Sets", keywords: "empty null set" },
-    StaticMath { glyph: "⊂", name: "Proper Subset", category: "Logic & Sets", keywords: "subset set" },
-    StaticMath { glyph: "⊄", name: "Not a Subset", category: "Logic & Sets", keywords: "not subset" },
-    StaticMath { glyph: "⊃", name: "Proper Superset", category: "Logic & Sets", keywords: "superset set" },
-    StaticMath { glyph: "⊆", name: "Subset or Equal", category: "Logic & Sets", keywords: "subset equal set" },
-    StaticMath { glyph: "⊈", name: "Neither Subset Nor Equal", category: "Logic & Sets", keywords: "not subset equal" },
-    StaticMath { glyph: "⊇", name: "Superset or Equal", category: "Logic & Sets", keywords: "superset equal set" },
-    StaticMath { glyph: "⊊", name: "Subset Not Equal", category: "Logic & Sets", keywords: "strict subset" },
-    StaticMath { glyph: "∪", name: "Union", category: "Logic & Sets", keywords: "union cup set" },
-    StaticMath { glyph: "∩", name: "Intersection", category: "Logic & Sets", keywords: "intersection cap set" },
-    StaticMath { glyph: "⋃", name: "N-ary Union", category: "Logic & Sets", keywords: "big union" },
-    StaticMath { glyph: "⋂", name: "N-ary Intersection", category: "Logic & Sets", keywords: "big intersection" },
-    StaticMath { glyph: "∖", name: "Set Minus", category: "Logic & Sets", keywords: "set minus difference" },
-    StaticMath { glyph: "∀", name: "For All", category: "Logic & Sets", keywords: "for all universal quantifier" },
-    StaticMath { glyph: "∃", name: "There Exists", category: "Logic & Sets", keywords: "exists existential quantifier" },
-    StaticMath { glyph: "∄", name: "Does Not Exist", category: "Logic & Sets", keywords: "not exists" },
-    StaticMath { glyph: "¬", name: "Logical NOT", category: "Logic & Sets", keywords: "not negation logic" },
-    StaticMath { glyph: "∧", name: "Logical AND", category: "Logic & Sets", keywords: "and conjunction logic" },
-    StaticMath { glyph: "∨", name: "Logical OR", category: "Logic & Sets", keywords: "or disjunction logic" },
-    StaticMath { glyph: "⋀", name: "N-ary Logical AND", category: "Logic & Sets", keywords: "big and" },
-    StaticMath { glyph: "⋁", name: "N-ary Logical OR", category: "Logic & Sets", keywords: "big or" },
-    StaticMath { glyph: "⊻", name: "XOR", category: "Logic & Sets", keywords: "xor exclusive or" },
-    StaticMath { glyph: "⊼", name: "NAND", category: "Logic & Sets", keywords: "nand" },
-    StaticMath { glyph: "⊽", name: "NOR", category: "Logic & Sets", keywords: "nor" },
-    StaticMath { glyph: "⊤", name: "True (Top)", category: "Logic & Sets", keywords: "top true tautology" },
-    StaticMath { glyph: "∴", name: "Therefore", category: "Logic & Sets", keywords: "therefore proof" },
-    StaticMath { glyph: "∵", name: "Because", category: "Logic & Sets", keywords: "because since proof" },
-    StaticMath { glyph: "∎", name: "Q.E.D. (End of Proof)", category: "Logic & Sets", keywords: "qed tombstone proof" },
-    StaticMath { glyph: "ℕ", name: "Natural Numbers", category: "Logic & Sets", keywords: "natural numbers N set" },
-    StaticMath { glyph: "ℤ", name: "Integers", category: "Logic & Sets", keywords: "integers Z set" },
-    StaticMath { glyph: "ℚ", name: "Rational Numbers", category: "Logic & Sets", keywords: "rational numbers Q set" },
-    StaticMath { glyph: "ℝ", name: "Real Numbers", category: "Logic & Sets", keywords: "real numbers R set" },
-    StaticMath { glyph: "ℂ", name: "Complex Numbers", category: "Logic & Sets", keywords: "complex numbers C set" },
-    StaticMath { glyph: "ℍ", name: "Quaternions", category: "Logic & Sets", keywords: "quaternions H" },
-    StaticMath { glyph: "ℙ", name: "Primes / Probability", category: "Logic & Sets", keywords: "primes probability P" },
-    StaticMath { glyph: "𝔽", name: "Finite Field", category: "Logic & Sets", keywords: "field F" },
-    // Geometry & Brackets
-    StaticMath { glyph: "∠", name: "Angle", category: "Geometry & Brackets", keywords: "angle geometry" },
-    StaticMath { glyph: "∡", name: "Measured Angle", category: "Geometry & Brackets", keywords: "measured angle" },
-    StaticMath { glyph: "∢", name: "Spherical Angle", category: "Geometry & Brackets", keywords: "spherical angle" },
-    StaticMath { glyph: "∟", name: "Right Angle", category: "Geometry & Brackets", keywords: "right angle 90" },
-    StaticMath { glyph: "△", name: "Triangle", category: "Geometry & Brackets", keywords: "triangle symmetric difference" },
-    StaticMath { glyph: "□", name: "Square / D'Alembertian", category: "Geometry & Brackets", keywords: "square box modal" },
-    StaticMath { glyph: "◊", name: "Diamond / Lozenge", category: "Geometry & Brackets", keywords: "diamond modal" },
-    StaticMath { glyph: "⟨", name: "Left Angle Bracket (Bra)", category: "Geometry & Brackets", keywords: "langle bra inner product" },
-    StaticMath { glyph: "⟩", name: "Right Angle Bracket (Ket)", category: "Geometry & Brackets", keywords: "rangle ket inner product" },
-    StaticMath { glyph: "⌊", name: "Left Floor", category: "Geometry & Brackets", keywords: "lfloor floor" },
-    StaticMath { glyph: "⌋", name: "Right Floor", category: "Geometry & Brackets", keywords: "rfloor floor" },
-    StaticMath { glyph: "⌈", name: "Left Ceiling", category: "Geometry & Brackets", keywords: "lceil ceil ceiling" },
-    StaticMath { glyph: "⌉", name: "Right Ceiling", category: "Geometry & Brackets", keywords: "rceil ceil ceiling" },
-    StaticMath { glyph: "⟦", name: "Left White Square Bracket", category: "Geometry & Brackets", keywords: "double bracket semantic" },
-    StaticMath { glyph: "⟧", name: "Right White Square Bracket", category: "Geometry & Brackets", keywords: "double bracket semantic" },
-    // Arrows
-    StaticMath { glyph: "→", name: "Right Arrow", category: "Arrows", keywords: "right arrow to maps" },
-    StaticMath { glyph: "←", name: "Left Arrow", category: "Arrows", keywords: "left arrow from" },
-    StaticMath { glyph: "↑", name: "Up Arrow", category: "Arrows", keywords: "up arrow" },
-    StaticMath { glyph: "↓", name: "Down Arrow", category: "Arrows", keywords: "down arrow" },
-    StaticMath { glyph: "↔", name: "Left-Right Arrow", category: "Arrows", keywords: "left right arrow bidirectional" },
-    StaticMath { glyph: "↕", name: "Up-Down Arrow", category: "Arrows", keywords: "up down arrow" },
-    StaticMath { glyph: "↗", name: "North-East Arrow", category: "Arrows", keywords: "nearrow increasing" },
-    StaticMath { glyph: "↘", name: "South-East Arrow", category: "Arrows", keywords: "searrow decreasing" },
-    StaticMath { glyph: "⇒", name: "Implies (Right Double)", category: "Arrows", keywords: "implies right double arrow" },
-    StaticMath { glyph: "⇐", name: "Implied By (Left Double)", category: "Arrows", keywords: "left double arrow" },
-    StaticMath { glyph: "⇔", name: "If and Only If (iff)", category: "Arrows", keywords: "iff equivalent double arrow" },
-    StaticMath { glyph: "↦", name: "Maps To", category: "Arrows", keywords: "maps to function arrow" },
-    StaticMath { glyph: "↪", name: "Hooked Right Arrow (Injection)", category: "Arrows", keywords: "hook arrow injection" },
-    StaticMath { glyph: "⟶", name: "Long Right Arrow", category: "Arrows", keywords: "long right arrow" },
-    StaticMath { glyph: "⟵", name: "Long Left Arrow", category: "Arrows", keywords: "long left arrow" },
-    StaticMath { glyph: "⟷", name: "Long Left-Right Arrow", category: "Arrows", keywords: "long bidirectional" },
-    StaticMath { glyph: "⟹", name: "Long Right Double Arrow", category: "Arrows", keywords: "long implies" },
-    StaticMath { glyph: "⟺", name: "Long Double Bidirectional", category: "Arrows", keywords: "long iff" },
-    StaticMath { glyph: "⇌", name: "Equilibrium Harpoons", category: "Arrows", keywords: "equilibrium reversible chemistry" },
-    StaticMath { glyph: "⇄", name: "Rightwards Over Leftwards", category: "Arrows", keywords: "bidirectional arrows" },
-    // Superscripts & Fractions
-    StaticMath { glyph: "⁰", name: "Superscript 0", category: "Superscripts & Fractions", keywords: "power 0 superscript" },
-    StaticMath { glyph: "¹", name: "Superscript 1", category: "Superscripts & Fractions", keywords: "power 1 superscript" },
-    StaticMath { glyph: "²", name: "Squared (Superscript 2)", category: "Superscripts & Fractions", keywords: "squared power 2 superscript" },
-    StaticMath { glyph: "³", name: "Cubed (Superscript 3)", category: "Superscripts & Fractions", keywords: "cubed power 3 superscript" },
-    StaticMath { glyph: "⁴", name: "Superscript 4", category: "Superscripts & Fractions", keywords: "power 4 superscript" },
-    StaticMath { glyph: "⁵", name: "Superscript 5", category: "Superscripts & Fractions", keywords: "power 5 superscript" },
-    StaticMath { glyph: "⁶", name: "Superscript 6", category: "Superscripts & Fractions", keywords: "power 6 superscript" },
-    StaticMath { glyph: "⁷", name: "Superscript 7", category: "Superscripts & Fractions", keywords: "power 7 superscript" },
-    StaticMath { glyph: "⁸", name: "Superscript 8", category: "Superscripts & Fractions", keywords: "power 8 superscript" },
-    StaticMath { glyph: "⁹", name: "Superscript 9", category: "Superscripts & Fractions", keywords: "power 9 superscript" },
-    StaticMath { glyph: "⁺", name: "Superscript Plus", category: "Superscripts & Fractions", keywords: "plus superscript" },
-    StaticMath { glyph: "⁻", name: "Superscript Minus", category: "Superscripts & Fractions", keywords: "negative power superscript" },
-    StaticMath { glyph: "ⁿ", name: "Superscript n", category: "Superscripts & Fractions", keywords: "power n superscript" },
-    StaticMath { glyph: "ⁱ", name: "Superscript i", category: "Superscripts & Fractions", keywords: "power i superscript" },
-    StaticMath { glyph: "₀", name: "Subscript 0", category: "Superscripts & Fractions", keywords: "sub 0 subscript" },
-    StaticMath { glyph: "₁", name: "Subscript 1", category: "Superscripts & Fractions", keywords: "sub 1 subscript" },
-    StaticMath { glyph: "₂", name: "Subscript 2", category: "Superscripts & Fractions", keywords: "sub 2 subscript" },
-    StaticMath { glyph: "₃", name: "Subscript 3", category: "Superscripts & Fractions", keywords: "sub 3 subscript" },
-    StaticMath { glyph: "₄", name: "Subscript 4", category: "Superscripts & Fractions", keywords: "sub 4 subscript" },
-    StaticMath { glyph: "₅", name: "Subscript 5", category: "Superscripts & Fractions", keywords: "sub 5 subscript" },
-    StaticMath { glyph: "₆", name: "Subscript 6", category: "Superscripts & Fractions", keywords: "sub 6 subscript" },
-    StaticMath { glyph: "₇", name: "Subscript 7", category: "Superscripts & Fractions", keywords: "sub 7 subscript" },
-    StaticMath { glyph: "₈", name: "Subscript 8", category: "Superscripts & Fractions", keywords: "sub 8 subscript" },
-    StaticMath { glyph: "₉", name: "Subscript 9", category: "Superscripts & Fractions", keywords: "sub 9 subscript" },
-    StaticMath { glyph: "ᵢ", name: "Subscript i", category: "Superscripts & Fractions", keywords: "sub i subscript" },
-    StaticMath { glyph: "ⱼ", name: "Subscript j", category: "Superscripts & Fractions", keywords: "sub j subscript" },
-    StaticMath { glyph: "ₖ", name: "Subscript k", category: "Superscripts & Fractions", keywords: "sub k subscript" },
-    StaticMath { glyph: "ₙ", name: "Subscript n", category: "Superscripts & Fractions", keywords: "sub n subscript" },
-    StaticMath { glyph: "ₓ", name: "Subscript x", category: "Superscripts & Fractions", keywords: "sub x subscript" },
-    StaticMath { glyph: "½", name: "One Half", category: "Superscripts & Fractions", keywords: "1/2 half fraction" },
-    StaticMath { glyph: "⅓", name: "One Third", category: "Superscripts & Fractions", keywords: "1/3 third fraction" },
-    StaticMath { glyph: "⅔", name: "Two Thirds", category: "Superscripts & Fractions", keywords: "2/3 thirds fraction" },
-    StaticMath { glyph: "¼", name: "One Quarter", category: "Superscripts & Fractions", keywords: "1/4 quarter fraction" },
-    StaticMath { glyph: "¾", name: "Three Quarters", category: "Superscripts & Fractions", keywords: "3/4 quarters fraction" },
-    StaticMath { glyph: "⅕", name: "One Fifth", category: "Superscripts & Fractions", keywords: "1/5 fifth fraction" },
-    StaticMath { glyph: "⅛", name: "One Eighth", category: "Superscripts & Fractions", keywords: "1/8 eighth fraction" },
+/// Official Unicode block ranges automatically expanded via `unicode_names2` (zero manual glyph listing).
+struct BlockSpec {
+    start: u32,
+    end: u32,
+    category: &'static str,
+    extra_keywords: &'static str,
+}
+
+const GENERAL_PRIORITY: &[PrioritySpec] = &[
+    // Dashes, Hyphens & Underlines
+    PrioritySpec { ch: '\u{2010}', category: "Dashes & Lines", aliases: "hyphen short dash" },
+    PrioritySpec { ch: '\u{2011}', category: "Dashes & Lines", aliases: "non-breaking hyphen dash" },
+    PrioritySpec { ch: '\u{2012}', category: "Dashes & Lines", aliases: "figure dash hyphen number" },
+    PrioritySpec { ch: '\u{2013}', category: "Dashes & Lines", aliases: "en dash medium hyphen range" },
+    PrioritySpec { ch: '\u{2014}', category: "Dashes & Lines", aliases: "em dash long hyphen" },
+    PrioritySpec { ch: '\u{2015}', category: "Dashes & Lines", aliases: "horizontal bar long dash quotation" },
+    PrioritySpec { ch: '\u{2E3A}', category: "Dashes & Lines", aliases: "two-em dash extra long hyphen" },
+    PrioritySpec { ch: '\u{2E3B}', category: "Dashes & Lines", aliases: "three-em dash longest hyphen divider" },
+    PrioritySpec { ch: '\u{2212}', category: "Dashes & Lines", aliases: "minus sign dash hyphen" },
+    PrioritySpec { ch: '\u{3030}', category: "Dashes & Lines", aliases: "wavy dash squiggle" },
+    PrioritySpec { ch: '_', category: "Dashes & Lines", aliases: "underscore underline low line" },
+    PrioritySpec { ch: '\u{FF3F}', category: "Dashes & Lines", aliases: "fullwidth underscore long underline wide low line" },
+    PrioritySpec { ch: '\u{2017}', category: "Dashes & Lines", aliases: "double underline double low line" },
+    PrioritySpec { ch: '\u{203E}', category: "Dashes & Lines", aliases: "overline macron top line" },
+    PrioritySpec { ch: '\u{23AF}', category: "Dashes & Lines", aliases: "horizontal line extension long bar" },
+    PrioritySpec { ch: '\u{2500}', category: "Dashes & Lines", aliases: "light horizontal line divider" },
+    PrioritySpec { ch: '\u{2501}', category: "Dashes & Lines", aliases: "heavy thick horizontal line divider" },
+    PrioritySpec { ch: '\u{2550}', category: "Dashes & Lines", aliases: "double horizontal line divider" },
+    PrioritySpec { ch: '\u{2504}', category: "Dashes & Lines", aliases: "dashed horizontal line" },
+    PrioritySpec { ch: '\u{2502}', category: "Dashes & Lines", aliases: "vertical line bar pipe" },
+    PrioritySpec { ch: '\u{2503}', category: "Dashes & Lines", aliases: "heavy thick vertical line bar" },
+    PrioritySpec { ch: '\u{2551}', category: "Dashes & Lines", aliases: "double vertical line bar" },
+    PrioritySpec { ch: '\u{00A6}', category: "Dashes & Lines", aliases: "broken vertical bar pipe" },
+    // Stars & Marks
+    PrioritySpec { ch: '★', category: "Stars & Marks", aliases: "star filled black star rating favorite" },
+    PrioritySpec { ch: '☆', category: "Stars & Marks", aliases: "star outline white star rating" },
+    PrioritySpec { ch: '✦', category: "Stars & Marks", aliases: "four pointed star sparkle" },
+    PrioritySpec { ch: '✧', category: "Stars & Marks", aliases: "white four pointed star sparkle" },
+    PrioritySpec { ch: '✶', category: "Stars & Marks", aliases: "six pointed star" },
+    PrioritySpec { ch: '✴', category: "Stars & Marks", aliases: "eight pointed star" },
+    PrioritySpec { ch: '✳', category: "Stars & Marks", aliases: "eight spoked asterisk star" },
+    PrioritySpec { ch: '✱', category: "Stars & Marks", aliases: "heavy asterisk star" },
+    PrioritySpec { ch: '❄', category: "Stars & Marks", aliases: "snowflake star" },
+    PrioritySpec { ch: '✓', category: "Stars & Marks", aliases: "check checkmark tick yes done" },
+    PrioritySpec { ch: '✔', category: "Stars & Marks", aliases: "heavy check checkmark tick yes done" },
+    PrioritySpec { ch: '✕', category: "Stars & Marks", aliases: "cross x cancel multiply close" },
+    PrioritySpec { ch: '✖', category: "Stars & Marks", aliases: "heavy cross x cancel close" },
+    PrioritySpec { ch: '✗', category: "Stars & Marks", aliases: "ballot x cross no wrong" },
+    PrioritySpec { ch: '✘', category: "Stars & Marks", aliases: "heavy ballot x cross no wrong" },
+    PrioritySpec { ch: '☐', category: "Stars & Marks", aliases: "checkbox unchecked ballot box todo" },
+    PrioritySpec { ch: '☑', category: "Stars & Marks", aliases: "checkbox checked ballot box done" },
+    PrioritySpec { ch: '☒', category: "Stars & Marks", aliases: "checkbox x crossed ballot box" },
+    PrioritySpec { ch: '♥', category: "Stars & Marks", aliases: "heart suit love" },
+    PrioritySpec { ch: '♡', category: "Stars & Marks", aliases: "white heart outline love" },
+    PrioritySpec { ch: '♠', category: "Stars & Marks", aliases: "spade card suit" },
+    PrioritySpec { ch: '♣', category: "Stars & Marks", aliases: "club card suit" },
+    PrioritySpec { ch: '♦', category: "Stars & Marks", aliases: "diamond card suit" },
+    // Shapes & Blocks
+    PrioritySpec { ch: '■', category: "Shapes & Blocks", aliases: "square filled box block" },
+    PrioritySpec { ch: '□', category: "Shapes & Blocks", aliases: "square outline empty box" },
+    PrioritySpec { ch: '▪', category: "Shapes & Blocks", aliases: "small square bullet" },
+    PrioritySpec { ch: '▫', category: "Shapes & Blocks", aliases: "small white square bullet" },
+    PrioritySpec { ch: '▬', category: "Shapes & Blocks", aliases: "rectangle filled horizontal bar" },
+    PrioritySpec { ch: '▭', category: "Shapes & Blocks", aliases: "rectangle outline white horizontal" },
+    PrioritySpec { ch: '▮', category: "Shapes & Blocks", aliases: "vertical rectangle filled bar" },
+    PrioritySpec { ch: '▯', category: "Shapes & Blocks", aliases: "vertical rectangle outline bar" },
+    PrioritySpec { ch: '▰', category: "Shapes & Blocks", aliases: "parallelogram filled" },
+    PrioritySpec { ch: '▱', category: "Shapes & Blocks", aliases: "parallelogram outline" },
+    PrioritySpec { ch: '●', category: "Shapes & Blocks", aliases: "circle filled dot bullet" },
+    PrioritySpec { ch: '○', category: "Shapes & Blocks", aliases: "circle outline ring hollow" },
+    PrioritySpec { ch: '◉', category: "Shapes & Blocks", aliases: "fisheye target circle radio" },
+    PrioritySpec { ch: '◎', category: "Shapes & Blocks", aliases: "bullseye concentric circle" },
+    PrioritySpec { ch: '▲', category: "Shapes & Blocks", aliases: "triangle up filled arrow" },
+    PrioritySpec { ch: '△', category: "Shapes & Blocks", aliases: "triangle up outline" },
+    PrioritySpec { ch: '▶', category: "Shapes & Blocks", aliases: "triangle right play filled" },
+    PrioritySpec { ch: '▷', category: "Shapes & Blocks", aliases: "triangle right outline" },
+    PrioritySpec { ch: '▼', category: "Shapes & Blocks", aliases: "triangle down filled" },
+    PrioritySpec { ch: '▽', category: "Shapes & Blocks", aliases: "triangle down outline" },
+    PrioritySpec { ch: '◀', category: "Shapes & Blocks", aliases: "triangle left filled" },
+    PrioritySpec { ch: '◁', category: "Shapes & Blocks", aliases: "triangle left outline" },
+    PrioritySpec { ch: '◆', category: "Shapes & Blocks", aliases: "diamond filled rhombus" },
+    PrioritySpec { ch: '◇', category: "Shapes & Blocks", aliases: "diamond outline rhombus" },
+    PrioritySpec { ch: '░', category: "Shapes & Blocks", aliases: "light shade block progress" },
+    PrioritySpec { ch: '▒', category: "Shapes & Blocks", aliases: "medium shade block progress" },
+    PrioritySpec { ch: '▓', category: "Shapes & Blocks", aliases: "dark shade block progress" },
+    PrioritySpec { ch: '█', category: "Shapes & Blocks", aliases: "full block solid bar progress" },
+    // Punctuation & Quotes
+    PrioritySpec { ch: '…', category: "Punctuation & Quotes", aliases: "ellipsis three dots" },
+    PrioritySpec { ch: '•', category: "Punctuation & Quotes", aliases: "bullet dot list" },
+    PrioritySpec { ch: '·', category: "Punctuation & Quotes", aliases: "middle dot interpunct" },
+    PrioritySpec { ch: '◦', category: "Punctuation & Quotes", aliases: "white bullet circle list" },
+    PrioritySpec { ch: '‣', category: "Punctuation & Quotes", aliases: "triangular bullet list" },
+    PrioritySpec { ch: '‘', category: "Punctuation & Quotes", aliases: "left single quote curly" },
+    PrioritySpec { ch: '’', category: "Punctuation & Quotes", aliases: "right single quote apostrophe curly" },
+    PrioritySpec { ch: '“', category: "Punctuation & Quotes", aliases: "left double quote curly" },
+    PrioritySpec { ch: '”', category: "Punctuation & Quotes", aliases: "right double quote curly" },
+    PrioritySpec { ch: '«', category: "Punctuation & Quotes", aliases: "left guillemet angle quote" },
+    PrioritySpec { ch: '»', category: "Punctuation & Quotes", aliases: "right guillemet angle quote" },
+    PrioritySpec { ch: '§', category: "Punctuation & Quotes", aliases: "section legal law" },
+    PrioritySpec { ch: '¶', category: "Punctuation & Quotes", aliases: "pilcrow paragraph" },
+    PrioritySpec { ch: '†', category: "Punctuation & Quotes", aliases: "dagger footnote" },
+    PrioritySpec { ch: '‡', category: "Punctuation & Quotes", aliases: "double dagger footnote" },
+    PrioritySpec { ch: '‽', category: "Punctuation & Quotes", aliases: "interrobang question exclamation" },
+    PrioritySpec { ch: '¿', category: "Punctuation & Quotes", aliases: "inverted question spanish" },
+    PrioritySpec { ch: '¡', category: "Punctuation & Quotes", aliases: "inverted exclamation spanish" },
+    // Currency
+    PrioritySpec { ch: '$', category: "Currency", aliases: "dollar usd currency money" },
+    PrioritySpec { ch: '€', category: "Currency", aliases: "euro eur currency money" },
+    PrioritySpec { ch: '£', category: "Currency", aliases: "pound gbp sterling currency money" },
+    PrioritySpec { ch: '¥', category: "Currency", aliases: "yen yuan jpy cny currency money" },
+    PrioritySpec { ch: '¢', category: "Currency", aliases: "cent currency money" },
+    PrioritySpec { ch: '₹', category: "Currency", aliases: "rupee inr currency money" },
+    PrioritySpec { ch: '₿', category: "Currency", aliases: "bitcoin btc crypto currency" },
+    // Technical & Keyboard
+    PrioritySpec { ch: '©', category: "Technical & Keyboard", aliases: "copyright legal" },
+    PrioritySpec { ch: '®', category: "Technical & Keyboard", aliases: "registered trademark legal" },
+    PrioritySpec { ch: '™', category: "Technical & Keyboard", aliases: "trademark tm legal" },
+    PrioritySpec { ch: '№', category: "Technical & Keyboard", aliases: "numero number sign" },
+    PrioritySpec { ch: '⌘', category: "Technical & Keyboard", aliases: "command cmd mac keyboard" },
+    PrioritySpec { ch: '⌥', category: "Technical & Keyboard", aliases: "option alt mac keyboard" },
+    PrioritySpec { ch: '⇧', category: "Technical & Keyboard", aliases: "shift key keyboard" },
+    PrioritySpec { ch: '⌃', category: "Technical & Keyboard", aliases: "control ctrl key keyboard" },
+    PrioritySpec { ch: '⏎', category: "Technical & Keyboard", aliases: "return enter key keyboard" },
+    PrioritySpec { ch: '⌫', category: "Technical & Keyboard", aliases: "backspace delete key keyboard" },
+    PrioritySpec { ch: '⇥', category: "Technical & Keyboard", aliases: "tab key keyboard" },
+    PrioritySpec { ch: '⎋', category: "Technical & Keyboard", aliases: "escape esc key keyboard" },
+    PrioritySpec { ch: '␣', category: "Technical & Keyboard", aliases: "space bar key keyboard" },
 ];
+
+const GENERAL_BLOCKS: &[BlockSpec] = &[
+    // General Punctuation (dashes, quotes, bullets, daggers, etc.)
+    BlockSpec { start: 0x2010, end: 0x2027, category: "Dashes & Lines", extra_keywords: "dash hyphen line punctuation" },
+    BlockSpec { start: 0x2030, end: 0x205E, category: "Punctuation & Quotes", extra_keywords: "punctuation quote mark" },
+    BlockSpec { start: 0x2E00, end: 0x2E4F, category: "Punctuation & Quotes", extra_keywords: "supplemental punctuation dash" },
+    // Stars, Dingbats & Misc Symbols
+    BlockSpec { start: 0x2700, end: 0x27BF, category: "Stars & Marks", extra_keywords: "dingbat star check cross mark" },
+    BlockSpec { start: 0x2600, end: 0x26FF, category: "Stars & Marks", extra_keywords: "misc symbol weather music chess" },
+    // Shapes & Block Elements
+    BlockSpec { start: 0x25A0, end: 0x25FF, category: "Shapes & Blocks", extra_keywords: "shape geometry square rectangle circle triangle diamond" },
+    BlockSpec { start: 0x2580, end: 0x259F, category: "Shapes & Blocks", extra_keywords: "block shade bar progress" },
+    // Box Drawing
+    BlockSpec { start: 0x2500, end: 0x257F, category: "Box Drawing", extra_keywords: "box line border corner table frame" },
+    // Currency Symbols
+    BlockSpec { start: 0x20A0, end: 0x20CF, category: "Currency", extra_keywords: "currency money sign" },
+    // Technical & Keyboard
+    BlockSpec { start: 0x2300, end: 0x23FF, category: "Technical & Keyboard", extra_keywords: "technical keyboard symbol control" },
+    BlockSpec { start: 0x2400, end: 0x2426, category: "Technical & Keyboard", extra_keywords: "control picture ascii key" },
+    // Enclosed & Circled
+    BlockSpec { start: 0x2460, end: 0x24FF, category: "Enclosed & Circled", extra_keywords: "circled enclosed number letter" },
+];
+
+const MATH_PRIORITY: &[PrioritySpec] = &[
+    // Operators
+    PrioritySpec { ch: '±', category: "Operators", aliases: "plus minus pm" },
+    PrioritySpec { ch: '∓', category: "Operators", aliases: "minus plus mp" },
+    PrioritySpec { ch: '−', category: "Operators", aliases: "minus subtract" },
+    PrioritySpec { ch: '×', category: "Operators", aliases: "times multiply cross" },
+    PrioritySpec { ch: '÷', category: "Operators", aliases: "divide obelus" },
+    PrioritySpec { ch: '·', category: "Operators", aliases: "middle dot product multiply" },
+    PrioritySpec { ch: '⋅', category: "Operators", aliases: "dot operator product" },
+    PrioritySpec { ch: '∘', category: "Operators", aliases: "compose composition ring" },
+    PrioritySpec { ch: '⊕', category: "Operators", aliases: "oplus direct sum xor" },
+    PrioritySpec { ch: '⊗', category: "Operators", aliases: "otimes tensor product" },
+    PrioritySpec { ch: '⊙', category: "Operators", aliases: "odot hadamard product" },
+    PrioritySpec { ch: '√', category: "Operators", aliases: "sqrt square root radical" },
+    PrioritySpec { ch: '∛', category: "Operators", aliases: "cbrt cube root" },
+    PrioritySpec { ch: '∜', category: "Operators", aliases: "fourth root" },
+    PrioritySpec { ch: '∞', category: "Operators", aliases: "infinity inf endless" },
+    PrioritySpec { ch: '°', category: "Operators", aliases: "degree angle celsius fahrenheit" },
+    PrioritySpec { ch: '‰', category: "Operators", aliases: "permille thousand" },
+    PrioritySpec { ch: '‱', category: "Operators", aliases: "basis point permyriad" },
+    PrioritySpec { ch: '′', category: "Operators", aliases: "prime derivative feet minutes" },
+    PrioritySpec { ch: '″', category: "Operators", aliases: "double prime inches seconds" },
+    PrioritySpec { ch: '‖', category: "Operators", aliases: "norm parallel double bar" },
+    // Relations
+    PrioritySpec { ch: '≠', category: "Relations", aliases: "not equal neq !=" },
+    PrioritySpec { ch: '≈', category: "Relations", aliases: "approx approximately roughly" },
+    PrioritySpec { ch: '≃', category: "Relations", aliases: "simeq asymptotically equal" },
+    PrioritySpec { ch: '≅', category: "Relations", aliases: "congruent isomorphic cong" },
+    PrioritySpec { ch: '≡', category: "Relations", aliases: "identical equivalent congruent mod" },
+    PrioritySpec { ch: '≢', category: "Relations", aliases: "not identical equivalent" },
+    PrioritySpec { ch: '≔', category: "Relations", aliases: "defined as colon equals assignment" },
+    PrioritySpec { ch: '≤', category: "Relations", aliases: "leq <= less equal" },
+    PrioritySpec { ch: '≥', category: "Relations", aliases: "geq >= greater equal" },
+    PrioritySpec { ch: '≪', category: "Relations", aliases: "much less than" },
+    PrioritySpec { ch: '≫', category: "Relations", aliases: "much greater than" },
+    PrioritySpec { ch: '∝', category: "Relations", aliases: "proportional to" },
+    PrioritySpec { ch: '⊥', category: "Relations", aliases: "perpendicular orthogonal bottom" },
+    PrioritySpec { ch: '∥', category: "Relations", aliases: "parallel to" },
+    PrioritySpec { ch: '⊢', category: "Relations", aliases: "turnstile proves derives" },
+    PrioritySpec { ch: '⊨', category: "Relations", aliases: "models entails true" },
+    // Greek essentials first
+    PrioritySpec { ch: 'α', category: "Greek", aliases: "alpha greek" },
+    PrioritySpec { ch: 'β', category: "Greek", aliases: "beta greek" },
+    PrioritySpec { ch: 'γ', category: "Greek", aliases: "gamma greek" },
+    PrioritySpec { ch: 'δ', category: "Greek", aliases: "delta greek" },
+    PrioritySpec { ch: 'ε', category: "Greek", aliases: "epsilon greek" },
+    PrioritySpec { ch: 'θ', category: "Greek", aliases: "theta angle greek" },
+    PrioritySpec { ch: 'λ', category: "Greek", aliases: "lambda wavelength greek" },
+    PrioritySpec { ch: 'μ', category: "Greek", aliases: "mu micro mean greek" },
+    PrioritySpec { ch: 'π', category: "Greek", aliases: "pi 3.14 circle greek" },
+    PrioritySpec { ch: 'ρ', category: "Greek", aliases: "rho density greek" },
+    PrioritySpec { ch: 'σ', category: "Greek", aliases: "sigma std dev greek" },
+    PrioritySpec { ch: 'τ', category: "Greek", aliases: "tau torque greek" },
+    PrioritySpec { ch: 'φ', category: "Greek", aliases: "phi golden ratio greek" },
+    PrioritySpec { ch: 'ψ', category: "Greek", aliases: "psi wave greek" },
+    PrioritySpec { ch: 'ω', category: "Greek", aliases: "omega angular greek" },
+    PrioritySpec { ch: 'Δ', category: "Greek", aliases: "capital delta change difference" },
+    PrioritySpec { ch: 'Σ', category: "Greek", aliases: "capital sigma sum" },
+    PrioritySpec { ch: 'Π', category: "Greek", aliases: "capital pi product" },
+    PrioritySpec { ch: 'Ω', category: "Greek", aliases: "capital omega ohm resistance" },
+    // Calculus & Letterlike
+    PrioritySpec { ch: '∂', category: "Calculus & Letterlike", aliases: "partial derivative del" },
+    PrioritySpec { ch: '∇', category: "Calculus & Letterlike", aliases: "nabla gradient divergence curl del" },
+    PrioritySpec { ch: '∫', category: "Calculus & Letterlike", aliases: "integral integrate calculus" },
+    PrioritySpec { ch: '∬', category: "Calculus & Letterlike", aliases: "double integral surface" },
+    PrioritySpec { ch: '∭', category: "Calculus & Letterlike", aliases: "triple integral volume" },
+    PrioritySpec { ch: '∮', category: "Calculus & Letterlike", aliases: "contour closed integral" },
+    PrioritySpec { ch: '∑', category: "Calculus & Letterlike", aliases: "sum summation sigma series" },
+    PrioritySpec { ch: '∏', category: "Calculus & Letterlike", aliases: "product pi series" },
+    PrioritySpec { ch: 'ℏ', category: "Calculus & Letterlike", aliases: "hbar planck quantum" },
+    PrioritySpec { ch: 'ℓ', category: "Calculus & Letterlike", aliases: "ell length liters" },
+    PrioritySpec { ch: 'ℜ', category: "Calculus & Letterlike", aliases: "real part complex Re" },
+    PrioritySpec { ch: 'ℑ', category: "Calculus & Letterlike", aliases: "imaginary part complex Im" },
+    PrioritySpec { ch: 'ℵ', category: "Calculus & Letterlike", aliases: "aleph null infinity cardinality" },
+    // Logic & Sets
+    PrioritySpec { ch: '∈', category: "Logic & Sets", aliases: "in element member set" },
+    PrioritySpec { ch: '∉', category: "Logic & Sets", aliases: "not in element set" },
+    PrioritySpec { ch: '∅', category: "Logic & Sets", aliases: "empty null set" },
+    PrioritySpec { ch: '⊂', category: "Logic & Sets", aliases: "subset set" },
+    PrioritySpec { ch: '⊃', category: "Logic & Sets", aliases: "superset set" },
+    PrioritySpec { ch: '⊆', category: "Logic & Sets", aliases: "subset equal set" },
+    PrioritySpec { ch: '⊇', category: "Logic & Sets", aliases: "superset equal set" },
+    PrioritySpec { ch: '∪', category: "Logic & Sets", aliases: "union cup set" },
+    PrioritySpec { ch: '∩', category: "Logic & Sets", aliases: "intersection cap set" },
+    PrioritySpec { ch: '∖', category: "Logic & Sets", aliases: "set minus difference" },
+    PrioritySpec { ch: '∀', category: "Logic & Sets", aliases: "for all universal quantifier" },
+    PrioritySpec { ch: '∃', category: "Logic & Sets", aliases: "there exists existential quantifier" },
+    PrioritySpec { ch: '∄', category: "Logic & Sets", aliases: "does not exist" },
+    PrioritySpec { ch: '¬', category: "Logic & Sets", aliases: "not negation logic" },
+    PrioritySpec { ch: '∧', category: "Logic & Sets", aliases: "and conjunction logic" },
+    PrioritySpec { ch: '∨', category: "Logic & Sets", aliases: "or disjunction logic" },
+    PrioritySpec { ch: '∴', category: "Logic & Sets", aliases: "therefore proof" },
+    PrioritySpec { ch: '∵', category: "Logic & Sets", aliases: "because since proof" },
+    PrioritySpec { ch: '∎', category: "Logic & Sets", aliases: "qed tombstone end proof" },
+    PrioritySpec { ch: 'ℕ', category: "Logic & Sets", aliases: "natural numbers N set" },
+    PrioritySpec { ch: 'ℤ', category: "Logic & Sets", aliases: "integers Z set" },
+    PrioritySpec { ch: 'ℚ', category: "Logic & Sets", aliases: "rational numbers Q set" },
+    PrioritySpec { ch: 'ℝ', category: "Logic & Sets", aliases: "real numbers R set" },
+    PrioritySpec { ch: 'ℂ', category: "Logic & Sets", aliases: "complex numbers C set" },
+    PrioritySpec { ch: '𝔼', category: "Logic & Sets", aliases: "expected value expectation E" },
+    // Geometry & Brackets
+    PrioritySpec { ch: '∠', category: "Geometry & Brackets", aliases: "angle geometry" },
+    PrioritySpec { ch: '∟', category: "Geometry & Brackets", aliases: "right angle 90" },
+    PrioritySpec { ch: '⟨', category: "Geometry & Brackets", aliases: "langle bra inner product" },
+    PrioritySpec { ch: '⟩', category: "Geometry & Brackets", aliases: "rangle ket inner product" },
+    PrioritySpec { ch: '⌊', category: "Geometry & Brackets", aliases: "lfloor floor" },
+    PrioritySpec { ch: '⌋', category: "Geometry & Brackets", aliases: "rfloor floor" },
+    PrioritySpec { ch: '⌈', category: "Geometry & Brackets", aliases: "lceil ceil ceiling" },
+    PrioritySpec { ch: '⌉', category: "Geometry & Brackets", aliases: "rceil ceil ceiling" },
+    PrioritySpec { ch: '⟦', category: "Geometry & Brackets", aliases: "double bracket semantic" },
+    PrioritySpec { ch: '⟧', category: "Geometry & Brackets", aliases: "double bracket semantic" },
+    // Arrows
+    PrioritySpec { ch: '→', category: "Arrows", aliases: "right arrow to maps" },
+    PrioritySpec { ch: '←', category: "Arrows", aliases: "left arrow from" },
+    PrioritySpec { ch: '↑', category: "Arrows", aliases: "up arrow" },
+    PrioritySpec { ch: '↓', category: "Arrows", aliases: "down arrow" },
+    PrioritySpec { ch: '↔', category: "Arrows", aliases: "left right arrow bidirectional" },
+    PrioritySpec { ch: '⇒', category: "Arrows", aliases: "implies right double arrow" },
+    PrioritySpec { ch: '⇐', category: "Arrows", aliases: "implied by left double arrow" },
+    PrioritySpec { ch: '⇔', category: "Arrows", aliases: "iff if and only if equivalent" },
+    PrioritySpec { ch: '↦', category: "Arrows", aliases: "maps to function arrow" },
+    PrioritySpec { ch: '⇌', category: "Arrows", aliases: "equilibrium harpoons chemistry" },
+    PrioritySpec { ch: '➜', category: "Arrows", aliases: "heavy right arrow" },
+    // Scripts & Fractions
+    PrioritySpec { ch: '²', category: "Scripts & Fractions", aliases: "squared power 2 superscript" },
+    PrioritySpec { ch: '³', category: "Scripts & Fractions", aliases: "cubed power 3 superscript" },
+    PrioritySpec { ch: '¹', category: "Scripts & Fractions", aliases: "power 1 superscript" },
+    PrioritySpec { ch: '⁰', category: "Scripts & Fractions", aliases: "power 0 superscript" },
+    PrioritySpec { ch: '½', category: "Scripts & Fractions", aliases: "1/2 half fraction" },
+    PrioritySpec { ch: '¼', category: "Scripts & Fractions", aliases: "1/4 quarter fraction" },
+    PrioritySpec { ch: '¾', category: "Scripts & Fractions", aliases: "3/4 three quarters fraction" },
+    PrioritySpec { ch: '⁄', category: "Scripts & Fractions", aliases: "fraction slash" },
+];
+
+const MATH_BLOCKS: &[BlockSpec] = &[
+    // Greek & Coptic (uppercase, lowercase, and math variants)
+    BlockSpec { start: 0x0391, end: 0x03C9, category: "Greek", extra_keywords: "greek letter" },
+    BlockSpec { start: 0x03D0, end: 0x03D6, category: "Greek", extra_keywords: "greek variant symbol" },
+    BlockSpec { start: 0x03F0, end: 0x03F5, category: "Greek", extra_keywords: "greek variant symbol" },
+    // Mathematical Operators (split semantically into Logic/Sets, Relations, Calculus, Operators)
+    BlockSpec { start: 0x2200, end: 0x220F, category: "Logic & Sets", extra_keywords: "logic set quantifier" },
+    BlockSpec { start: 0x2210, end: 0x2226, category: "Operators", extra_keywords: "math operator arithmetic" },
+    BlockSpec { start: 0x2227, end: 0x2233, category: "Calculus & Letterlike", extra_keywords: "integral calculus logic" },
+    BlockSpec { start: 0x2234, end: 0x228B, category: "Relations", extra_keywords: "relation compare equal subset" },
+    BlockSpec { start: 0x228C, end: 0x22FF, category: "Operators", extra_keywords: "math operator set logic" },
+    // Letterlike Symbols (ℝ, ℂ, ℕ, ℤ, ℚ, ℏ, ℓ, ℵ, etc.)
+    BlockSpec { start: 0x2100, end: 0x214F, category: "Calculus & Letterlike", extra_keywords: "letterlike math constant" },
+    // Arrows + Supplemental Arrows-A & B
+    BlockSpec { start: 0x2190, end: 0x21FF, category: "Arrows", extra_keywords: "arrow direction" },
+    BlockSpec { start: 0x27F0, end: 0x27FF, category: "Arrows", extra_keywords: "long arrow" },
+    BlockSpec { start: 0x2900, end: 0x297F, category: "Arrows", extra_keywords: "supplemental arrow" },
+    // Miscellaneous Mathematical Symbols-A & B (brackets, angles, geometry)
+    BlockSpec { start: 0x27C0, end: 0x27EF, category: "Geometry & Brackets", extra_keywords: "math bracket geometry" },
+    BlockSpec { start: 0x2980, end: 0x29FF, category: "Geometry & Brackets", extra_keywords: "math bracket delimiter geometry" },
+    // Supplemental Mathematical Operators
+    BlockSpec { start: 0x2A00, end: 0x2AFF, category: "Operators", extra_keywords: "supplemental math operator" },
+    // Superscripts, Subscripts & Fractions
+    BlockSpec { start: 0x2070, end: 0x209F, category: "Scripts & Fractions", extra_keywords: "superscript subscript power index" },
+    BlockSpec { start: 0x2150, end: 0x218B, category: "Scripts & Fractions", extra_keywords: "fraction roman numeral" },
+];
+
+fn is_printable_symbol(ch: char) -> bool {
+    if ch.is_control() || ch.is_whitespace() {
+        return false;
+    }
+    // Skip invisible format / bidi / zero-width characters in General Punctuation
+    let cp = ch as u32;
+    if (0x200B..=0x200F).contains(&cp)
+        || (0x2028..=0x202F).contains(&cp)
+        || (0x2060..=0x206F).contains(&cp)
+    {
+        return false;
+    }
+    unicode_names2::name(ch).is_some()
+}
+
+fn title_case_unicode_name(raw: &str) -> String {
+    raw.split(' ')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => {
+                    let mut out = String::with_capacity(word.len());
+                    out.push(first);
+                    for c in chars {
+                        out.push(c.to_ascii_lowercase());
+                    }
+                    out
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_entry(ch: char, category: &str, extra_keywords: &str) -> Option<SymbolEntry> {
+    if !is_printable_symbol(ch) {
+        return None;
+    }
+    let raw_name = unicode_names2::name(ch)?.to_string();
+    let name = title_case_unicode_name(&raw_name);
+    let codepoint = format!("U+{:04X}", ch as u32);
+    let keywords = if extra_keywords.is_empty() {
+        format!("{} {}", raw_name.to_ascii_lowercase(), codepoint.to_ascii_lowercase())
+    } else {
+        format!(
+            "{} {} {}",
+            extra_keywords,
+            raw_name.to_ascii_lowercase(),
+            codepoint.to_ascii_lowercase()
+        )
+    };
+    Some(SymbolEntry {
+        glyph: ch.to_string(),
+        name,
+        category: category.to_string(),
+        keywords,
+        codepoint,
+        is_emoji: false,
+    })
+}
+
+fn build_catalog(priorities: &[PrioritySpec], blocks: &[BlockSpec]) -> Vec<SymbolEntry> {
+    let mut seen: HashSet<char> = HashSet::new();
+    let mut entries = Vec::with_capacity(1200);
+
+    for p in priorities {
+        if seen.insert(p.ch) {
+            if let Some(entry) = build_entry(p.ch, p.category, p.aliases) {
+                entries.push(entry);
+            }
+        }
+    }
+
+    for b in blocks {
+        for cp in b.start..=b.end {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            if seen.insert(ch) {
+                if let Some(entry) = build_entry(ch, b.category, b.extra_keywords) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+
+    entries
+}
+
+fn general_symbols_catalog() -> &'static [SymbolEntry] {
+    static CATALOG: OnceLock<Vec<SymbolEntry>> = OnceLock::new();
+    CATALOG.get_or_init(|| build_catalog(GENERAL_PRIORITY, GENERAL_BLOCKS))
+}
+
+fn math_symbols_catalog() -> &'static [SymbolEntry] {
+    static CATALOG: OnceLock<Vec<SymbolEntry>> = OnceLock::new();
+    CATALOG.get_or_init(|| build_catalog(MATH_PRIORITY, MATH_BLOCKS))
+}
+
+fn glyph_lookup_map() -> &'static HashMap<String, SymbolEntry> {
+    static MAP: OnceLock<HashMap<String, SymbolEntry>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::new();
+        for entry in general_symbols_catalog()
+            .iter()
+            .chain(math_symbols_catalog().iter())
+        {
+            map.entry(entry.glyph.clone())
+                .or_insert_with(|| entry.clone());
+        }
+        map
+    })
+}
+
+fn matches_query(entry: &SymbolEntry, tokens: &[&str], raw_q: &str) -> bool {
+    if raw_q.is_empty() {
+        return true;
+    }
+    if entry.glyph == raw_q {
+        return true;
+    }
+    let name_lc = entry.name.to_ascii_lowercase();
+    let kw_lc = entry.keywords.to_ascii_lowercase();
+    let cp_lc = entry.codepoint.to_ascii_lowercase();
+    tokens
+        .iter()
+        .all(|t| name_lc.contains(t) || kw_lc.contains(t) || cp_lc.contains(t))
+}
+
+fn search_catalog(catalog: &[SymbolEntry], query: &str, category: &str) -> Vec<SymbolEntry> {
+    let raw_q = query.trim();
+    let q_lc = raw_q.to_ascii_lowercase();
+    let tokens: Vec<&str> = q_lc.split_whitespace().collect();
+
+    catalog
+        .iter()
+        .filter(|e| category == "All" || e.category == category)
+        .filter(|e| matches_query(e, &tokens, raw_q))
+        .cloned()
+        .collect()
+}
 
 fn emoji_group_name(g: emojis::Group) -> &'static str {
     match g {
@@ -304,11 +543,18 @@ pub fn search_emojis(query: &str, category: &str, limit: usize) -> Vec<SymbolEnt
                 continue;
             }
         }
+        let codepoint = e
+            .as_str()
+            .chars()
+            .next()
+            .map(|c| format!("U+{:04X}", c as u32))
+            .unwrap_or_default();
         out.push(SymbolEntry {
             glyph: e.as_str().to_string(),
             name: name.to_string(),
             category: cat.to_string(),
             keywords: shortcode.to_string(),
+            codepoint,
             is_emoji: true,
         });
         if out.len() >= limit {
@@ -318,25 +564,70 @@ pub fn search_emojis(query: &str, category: &str, limit: usize) -> Vec<SymbolEnt
     out
 }
 
+pub fn search_general_symbols(query: &str, category: &str) -> Vec<SymbolEntry> {
+    search_catalog(general_symbols_catalog(), query, category)
+}
+
 pub fn search_math_symbols(query: &str, category: &str) -> Vec<SymbolEntry> {
-    let q = query.trim().to_ascii_lowercase();
-    MATH_SYMBOLS
-        .iter()
-        .filter(|m| category == "All" || m.category == category)
-        .filter(|m| {
-            if q.is_empty() {
-                return true;
+    search_catalog(math_symbols_catalog(), query, category)
+}
+
+/// Searches across General Symbols, Math Symbols, and Emojis (used as a smart cross-tab fallback).
+pub fn search_all_symbols(query: &str, emoji_limit: usize) -> Vec<SymbolEntry> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for entry in search_general_symbols(query, "All")
+        .into_iter()
+        .chain(search_math_symbols(query, "All"))
+        .chain(search_emojis(query, "All", emoji_limit))
+    {
+        if seen.insert(entry.glyph.clone()) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Looks up the full metadata (name, category, Unicode codepoint) for any glyph (used by Recent tab).
+pub fn lookup_symbol_entry(glyph: &str, kind: &str) -> SymbolEntry {
+    if let Some(entry) = glyph_lookup_map().get(glyph) {
+        return entry.clone();
+    }
+    if let Some(e) = emojis::get(glyph) {
+        let codepoint = glyph
+            .chars()
+            .next()
+            .map(|c| format!("U+{:04X}", c as u32))
+            .unwrap_or_default();
+        return SymbolEntry {
+            glyph: glyph.to_string(),
+            name: e.name().to_string(),
+            category: emoji_group_name(e.group()).to_string(),
+            keywords: e.shortcode().unwrap_or("").to_string(),
+            codepoint,
+            is_emoji: true,
+        };
+    }
+    let ch = glyph.chars().next();
+    let codepoint = ch
+        .map(|c| format!("U+{:04X}", c as u32))
+        .unwrap_or_default();
+    let name = ch
+        .and_then(unicode_names2::name)
+        .map(|n| title_case_unicode_name(&n.to_string()))
+        .unwrap_or_else(|| {
+            if kind == "emoji" {
+                "Recent Emoji".into()
+            } else {
+                "Recent Symbol".into()
             }
-            m.name.to_ascii_lowercase().contains(&q)
-                || m.keywords.to_ascii_lowercase().contains(&q)
-                || m.glyph == q
-        })
-        .map(|m| SymbolEntry {
-            glyph: m.glyph.to_string(),
-            name: m.name.to_string(),
-            category: m.category.to_string(),
-            keywords: m.keywords.to_string(),
-            is_emoji: false,
-        })
-        .collect()
+        });
+    SymbolEntry {
+        glyph: glyph.to_string(),
+        name,
+        category: "Recent".to_string(),
+        keywords: String::new(),
+        codepoint,
+        is_emoji: kind == "emoji",
+    }
 }

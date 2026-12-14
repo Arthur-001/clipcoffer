@@ -11,7 +11,8 @@ use gtk4::{
 
 use clipcoffer_core::models::{ClipboardItemType, NewClipboardItem};
 use clipcoffer_core::symbols::{
-    search_emojis, search_math_symbols, SymbolEntry, EMOJI_CATEGORIES, MATH_CATEGORIES,
+    lookup_symbol_entry, search_all_symbols, search_emojis, search_general_symbols,
+    search_math_symbols, SymbolEntry, EMOJI_CATEGORIES, MATH_CATEGORIES, SYMBOL_CATEGORIES,
 };
 
 use crate::state::AppContext;
@@ -19,8 +20,17 @@ use crate::state::AppContext;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SymbolsMode {
     Emoji,
+    Symbols,
     Math,
     Recent,
+}
+
+fn format_symbol_tooltip(entry: &SymbolEntry) -> String {
+    if entry.codepoint.is_empty() {
+        format!("{} ({})", entry.name, entry.category)
+    } else {
+        format!("{} · {} ({})", entry.name, entry.codepoint, entry.category)
+    }
 }
 
 /// Builds a persistent, non-closing Emoji & Math Symbols picker widget.
@@ -39,13 +49,17 @@ pub fn build_symbols_picker_widget(
     root.set_margin_start(8);
     root.set_margin_end(8);
 
-    // Top row: Sub-tabs (Emoji | Math & Symbols | Recent) + Search
+    // Top row: Sub-tabs (Emoji | Symbols | Math | Recent) + Search
     let top_row = GtkBox::new(Orientation::Horizontal, 6);
     let emoji_tab = ToggleButton::with_label("Emoji");
     emoji_tab.set_active(true);
     emoji_tab.add_css_class("flat");
 
-    let math_tab = ToggleButton::with_label("Math & Symbols");
+    let symbols_tab = ToggleButton::with_label("Symbols");
+    symbols_tab.set_group(Some(&emoji_tab));
+    symbols_tab.add_css_class("flat");
+
+    let math_tab = ToggleButton::with_label("Math");
     math_tab.set_group(Some(&emoji_tab));
     math_tab.add_css_class("flat");
 
@@ -54,10 +68,13 @@ pub fn build_symbols_picker_widget(
     recent_tab.add_css_class("flat");
 
     let search = SearchEntry::new();
-    search.set_placeholder_text(Some("Search emoji or math (e.g. integral, alpha, fire)…"));
+    search.set_placeholder_text(Some(
+        "Search emoji, symbols, math (e.g. em dash, star, rectangle, integral)…",
+    ));
     search.set_hexpand(true);
 
     top_row.append(&emoji_tab);
+    top_row.append(&symbols_tab);
     top_row.append(&math_tab);
     top_row.append(&recent_tab);
     top_row.append(&search);
@@ -133,8 +150,9 @@ pub fn build_symbols_picker_widget(
             let cat = cat_c.borrow().clone();
             let m = *mode_c.borrow();
 
-            let entries: Vec<SymbolEntry> = match m {
+            let mut entries: Vec<SymbolEntry> = match m {
                 SymbolsMode::Emoji => search_emojis(&q, &cat, usize::MAX),
+                SymbolsMode::Symbols => search_general_symbols(&q, &cat),
                 SymbolsMode::Math => search_math_symbols(&q, &cat),
                 SymbolsMode::Recent => {
                     let recents = ctx_c
@@ -143,22 +161,26 @@ pub fn build_symbols_picker_widget(
                         .ok()
                         .and_then(|db| db.get_recent_symbols(60).ok())
                         .unwrap_or_default();
+                    let q_lc = q.trim().to_ascii_lowercase();
                     recents
                         .into_iter()
-                        .map(|r| SymbolEntry {
-                            glyph: r.symbol,
-                            name: if r.kind == "emoji" {
-                                "Recent Emoji".into()
-                            } else {
-                                "Recent Math Symbol".into()
-                            },
-                            category: "Recent".into(),
-                            keywords: String::new(),
-                            is_emoji: r.kind == "emoji",
+                        .map(|r| lookup_symbol_entry(&r.symbol, &r.kind))
+                        .filter(|e| {
+                            q_lc.is_empty()
+                                || e.name.to_ascii_lowercase().contains(&q_lc)
+                                || e.keywords.to_ascii_lowercase().contains(&q_lc)
+                                || e.codepoint.to_ascii_lowercase().contains(&q_lc)
+                                || e.glyph == q.trim()
                         })
                         .collect()
                 }
             };
+
+            // Cross-tab fallback: if a non-empty search finds nothing in the current tab,
+            // automatically search across Symbols, Math, and Emoji so users never hit a dead end.
+            if entries.is_empty() && !q.trim().is_empty() {
+                entries = search_all_symbols(&q, 120);
+            }
 
             if entries.is_empty() {
                 let empty = Label::new(Some("No matching symbols found."));
@@ -171,7 +193,7 @@ pub fn build_symbols_picker_widget(
                 let btn = Button::with_label(&entry.glyph);
                 btn.add_css_class("flat");
                 btn.add_css_class("cc-symbol-btn");
-                btn.set_tooltip_text(Some(&format!("{} ({})", entry.name, entry.category)));
+                btn.set_tooltip_text(Some(&format_symbol_tooltip(entry)));
 
                 let glyph = entry.glyph.clone();
                 let name = entry.name.clone();
@@ -218,7 +240,7 @@ pub fn build_symbols_picker_widget(
                         let btn = Button::with_label(&entry.glyph);
                         btn.add_css_class("flat");
                         btn.add_css_class("cc-symbol-btn");
-                        btn.set_tooltip_text(Some(&format!("{} ({})", entry.name, entry.category)));
+                        btn.set_tooltip_text(Some(&format_symbol_tooltip(&entry)));
 
                         let glyph = entry.glyph;
                         let name = entry.name;
@@ -256,6 +278,7 @@ pub fn build_symbols_picker_widget(
             }
             let cats: &[&str] = match *mode_c.borrow() {
                 SymbolsMode::Emoji => EMOJI_CATEGORIES,
+                SymbolsMode::Symbols => SYMBOL_CATEGORIES,
                 SymbolsMode::Math => MATH_CATEGORIES,
                 SymbolsMode::Recent => &[],
             };
@@ -299,6 +322,18 @@ pub fn build_symbols_picker_widget(
         emoji_tab.connect_toggled(move |b| {
             if b.is_active() {
                 *m.borrow_mut() = SymbolsMode::Emoji;
+                rc();
+                pg();
+            }
+        });
+    }
+    {
+        let m = mode.clone();
+        let rc = rebuild_categories.clone();
+        let pg = populate_grid.clone();
+        symbols_tab.connect_toggled(move |b| {
+            if b.is_active() {
+                *m.borrow_mut() = SymbolsMode::Symbols;
                 rc();
                 pg();
             }
